@@ -72,6 +72,42 @@ static class Settings
     static string B(bool b) { return b ? "1" : "0"; }
 }
 
+// Identifies a monitor by its device path (model + connection). Screen.DeviceName ("\\.\DISPLAY1")
+// is only a number Windows may hand to a different monitor after a reboot or reconnect.
+static class DisplayId
+{
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct DISPLAY_DEVICE
+    {
+        public int cb;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
+        public int StateFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+    }
+
+    const int EDD_GET_DEVICE_INTERFACE_NAME = 1;
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern bool EnumDisplayDevices(string device, int index, ref DISPLAY_DEVICE info, int flags);
+
+    public static string Of(Screen screen)
+    {
+        var info = new DISPLAY_DEVICE { cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE)) };
+        return EnumDisplayDevices(screen.DeviceName, 0, ref info, EDD_GET_DEVICE_INTERFACE_NAME) && !string.IsNullOrEmpty(info.DeviceID)
+            ? info.DeviceID : screen.DeviceName;
+    }
+
+    // Converts choices saved by 1.3.0 and earlier, which stored the DeviceName.
+    public static bool Migrate(HashSet<string> excluded, IEnumerable<KeyValuePair<string, string>> namesToIds)
+    {
+        bool changed = false;
+        foreach (var pair in namesToIds)
+            if (pair.Key != pair.Value && excluded.Remove(pair.Key)) { excluded.Add(pair.Value); changed = true; }
+        return changed;
+    }
+}
+
 // Per-user Run key entry that launches Blackout into the tray (without blacking out) at sign-in.
 static class StartWithWindows
 {
@@ -413,7 +449,7 @@ sealed class Controller : ApplicationContext
 
     static Screen[] CoveredScreens()
     {
-        var screens = Screen.AllScreens.Where(s => !Settings.ExcludedDisplays.Contains(s.DeviceName)).ToArray();
+        var screens = Screen.AllScreens.Where(s => !Settings.ExcludedDisplays.Contains(DisplayId.Of(s))).ToArray();
         return screens.Length > 0 ? screens : Screen.AllScreens;
     }
 
@@ -542,12 +578,13 @@ sealed class Controller : ApplicationContext
         for (int i = 0; i < screens.Length; i++)
         {
             var s = screens[i];
+            var id = DisplayId.Of(s);
             var name = string.Format("Display {0}{1} — {2}×{3}", i + 1, s.Primary ? " (main)" : "", s.Bounds.Width, s.Bounds.Height);
-            var item = new ToolStripMenuItem(name) { Checked = !Settings.ExcludedDisplays.Contains(s.DeviceName) };
+            var item = new ToolStripMenuItem(name) { Checked = !Settings.ExcludedDisplays.Contains(id) };
             item.Click += (o, e) =>
             {
-                if (!Settings.ExcludedDisplays.Remove(s.DeviceName)) Settings.ExcludedDisplays.Add(s.DeviceName);
-                item.Checked = !Settings.ExcludedDisplays.Contains(s.DeviceName);
+                if (!Settings.ExcludedDisplays.Remove(id)) Settings.ExcludedDisplays.Add(id);
+                item.Checked = !Settings.ExcludedDisplays.Contains(id);
                 Settings.Save();
                 if (active) BuildForms(forms.Contains(Form.ActiveForm));
             };
@@ -681,6 +718,8 @@ static class Program
         Application.EnableVisualStyles();
         SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
         Settings.Load();
+        if (DisplayId.Migrate(Settings.ExcludedDisplays, Screen.AllScreens.Select(s => new KeyValuePair<string, string>(s.DeviceName, DisplayId.Of(s)))))
+            Settings.Save();
         StartWithWindows.Refresh();
         var controller = new Controller();
         var ui = SynchronizationContext.Current;
