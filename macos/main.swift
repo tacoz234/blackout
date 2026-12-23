@@ -335,6 +335,13 @@ enum LoginItem {
 
     static var isEnabled: Bool { FileManager.default.fileExists(atPath: url.path) }
 
+    // Running from the disk image or from App Translocation: this path is gone after a restart.
+    static var isTemporaryCopy: Bool {
+        let app = Bundle.main.bundleURL
+        if app.path.contains("/AppTranslocation/") { return true }
+        return (try? app.resourceValues(forKeys: [.volumeIsReadOnlyKey]))?.volumeIsReadOnly == true
+    }
+
     static func set(_ enabled: Bool) {
         guard enabled else { try? FileManager.default.removeItem(at: url); return }
         guard let exe = Bundle.main.executablePath else { return }
@@ -352,7 +359,7 @@ enum LoginItem {
 
     // Keeps the agent pointing at this copy of the app if it was moved or reinstalled.
     // Test builds leave it alone, so running one never takes over the installed app's login item.
-    static func refresh() { if isEnabled && !Updater.isDevBuild { set(true) } }
+    static func refresh() { if isEnabled && !Updater.isDevBuild && !isTemporaryCopy { set(true) } }
 }
 
 // Finds newer releases on GitHub and installs them over this copy of the app.
@@ -739,7 +746,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(ActionItem("End Blackout When Mac Locks", isOn: { Settings.endOnLock }, stayOpen: true) {
             Settings.endOnLock.toggle()
         })
-        menu.addItem(ActionItem("Open at Login", isOn: { LoginItem.isEnabled }, stayOpen: true) {
+        menu.addItem(ActionItem("Open at Login", isOn: { LoginItem.isEnabled }, stayOpen: true) { [weak self, weak menu] in
+            if !LoginItem.isEnabled && LoginItem.isTemporaryCopy {
+                menu?.cancelTracking()
+                DispatchQueue.main.async {
+                    self?.alert("Move Blackout First", "Move Blackout to your Applications folder and open it from there, then turn on Open at Login.")
+                }
+                return
+            }
             LoginItem.set(!LoginItem.isEnabled)
         })
         menu.addItem(.separator())
