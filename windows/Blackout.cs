@@ -234,8 +234,24 @@ sealed class BlackForm : Form
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
-        if (keyData == Keys.Escape || Settings.ExitOnInput) { owner.RequestStop(); return true; }
+        bool repeat = ((long)msg.LParam & 0x40000000) != 0;   // still held from before, e.g. from the hotkey
+        if (keyData == Keys.Escape || (Settings.ExitOnInput && !repeat && !IsModifier(keyData)))
+        {
+            owner.RequestStop();
+            return true;
+        }
         return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    // Modifiers don't count as "any key": they are the start of the hotkey, which would then
+    // find the blackout already ended and start it again.
+    internal static bool IsModifier(Keys keyData)
+    {
+        switch (keyData & Keys.KeyCode)
+        {
+            case Keys.ControlKey: case Keys.ShiftKey: case Keys.Menu: case Keys.LWin: case Keys.RWin: return true;
+            default: return false;
+        }
     }
 
     protected override void OnMouseDown(MouseEventArgs e)

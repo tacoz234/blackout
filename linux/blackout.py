@@ -105,7 +105,8 @@ class Cover(Gtk.ApplicationWindow):
     def key_pressed(self, _window, event):
         if (event.keyval == Gdk.KEY_Escape
                 or (event.keyval == Gdk.KEY_F4 and getattr(event, 'state', 0) & Gdk.ModifierType.MOD1_MASK)
-                or self.owner.settings['input']):
+                # Modifiers begin the global shortcut; ending here would let the shortcut start it again.
+                or (self.owner.settings['input'] and not getattr(event, 'is_modifier', False))):
             self.owner.stop()
             return True
         return False

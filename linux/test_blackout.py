@@ -101,6 +101,13 @@ class Behavior(unittest.TestCase):
                 self.assertTrue(window.end_event())
             self.assertFalse(self.app.covers, action)
 
+    def test_modifier_alone_does_not_count_as_any_key(self):
+        self.app.settings['input'] = True
+        self.app.start()
+        window = self.app.covers[0]
+        window.key_pressed(window, types.SimpleNamespace(keyval=Gdk.KEY_Control_L, is_modifier=True))
+        self.assertTrue(self.app.covers)
+
     def test_input_motion_threshold_and_startup_grace(self):
         self.app.settings['input'] = True
         self.app.start()
