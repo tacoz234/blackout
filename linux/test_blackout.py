@@ -237,6 +237,12 @@ class Behavior(unittest.TestCase):
         self.app.monitors_changed()
         self.assertTrue(self.app.covers)
 
+    def test_exit_hint_names_only_a_working_shortcut(self):
+        self.assertEqual(self.app.exit_hint(False), 'Press Escape to exit')
+        for label, expected in [('Meta+F9', 'Press Meta+F9 to exit'), ('', 'Click here, then press Escape to exit')]:
+            with patch.object(self.app, 'desktop', types.SimpleNamespace(shortcut=types.SimpleNamespace(label=label))):
+                self.assertEqual(self.app.exit_hint(True), expected)
+
     def test_settings_and_login_paths_with_spaces(self):
         self.app.settings['clock'] = True
         self.app.save()

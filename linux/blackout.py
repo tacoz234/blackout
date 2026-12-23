@@ -276,10 +276,16 @@ class Blackout(Gtk.Application):
             self.controls.hide()
         self.started_at = time.monotonic()
         partial = self.build_covers()
-        self.covers[0].flash('Press Ctrl+Alt+B to exit' if partial else 'Press Escape to exit')
+        self.covers[0].flash(self.exit_hint(partial))
         self.apply_awake()
         self.reset_timer()
         self.refresh_menu()
+
+    def exit_hint(self, partial):
+        if not partial:
+            return 'Press Escape to exit'
+        label = self.desktop.shortcut.label if self.desktop and self.desktop.shortcut else ''
+        return f'Press {label} to exit' if label else 'Click here, then press Escape to exit'
 
     def build_covers(self):
         """Cover the chosen monitors, replacing any existing covers. Returns whether some stay visible."""
