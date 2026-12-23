@@ -171,6 +171,7 @@ class Blackout(Gtk.Application):
         self.update_timer = None
         self.update_busy = False
         self.update = None
+        self.notified_version = None
         self.update_status = ''
         self.restart = False
         self.started_at = 0
@@ -328,6 +329,7 @@ class Blackout(Gtk.Application):
         self.reset_timer()
         self.apply_awake()
         self.refresh_menu()
+        self.notify_update()
 
     def integrations_changed(self):
         if self.controls and hasattr(self, 'integration_label'):
@@ -345,11 +347,18 @@ class Blackout(Gtk.Application):
         else:
             print(f'{title}: {message}', file=sys.stderr)
 
+    def notify_update(self):
+        """Announce each version once, waiting for a blackout to end so it doesn't light up the screen."""
+        if self.update and not self.active and self.notified_version != self.update['version']:
+            self.notified_version = self.update['version']
+            self.notify('Blackout updates', 'Update available: ' + self.update['version'])
+
     def quit_app(self):
         self.quit()
         return GLib.SOURCE_REMOVE
 
     def do_shutdown(self):
+        self.update = None  # Nothing left to announce.
         self.stop()
         if self.update_timer:
             GLib.source_remove(self.update_timer)
@@ -545,11 +554,15 @@ class Blackout(Gtk.Application):
                 release, error = None, str(caught)
             def finish():
                 self.update_busy = False
-                self.update = release
+                if not error:  # A failed check doesn't undo an update found earlier.
+                    self.update = release
                 self.update_status = error or ('Update available: ' + release['version'] if release else 'Up to date')
                 self.refresh_menu()
-                if manual or release:
+                if manual:
+                    self.notified_version = release['version'] if release else self.notified_version
                     self.notify('Blackout updates', self.update_status)
+                else:
+                    self.notify_update()
                 return GLib.SOURCE_REMOVE
             GLib.idle_add(finish)
         threading.Thread(target=worker, daemon=True).start()

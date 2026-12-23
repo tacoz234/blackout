@@ -243,6 +243,26 @@ class Behavior(unittest.TestCase):
             with patch.object(self.app, 'desktop', types.SimpleNamespace(shortcut=types.SimpleNamespace(label=label))):
                 self.assertEqual(self.app.exit_hint(True), expected)
 
+    def test_updates_are_announced_once_and_not_during_blackout(self):
+        found = {'version': '9.0.0', 'url': '', 'sha256': ''}
+        def check(result):
+            with patch.object(updater, 'find_newer', side_effect=[result]):
+                self.app.check_updates()
+                deadline = time.monotonic() + 3
+                while self.app.update_busy and time.monotonic() < deadline:
+                    drain(0.01)
+        self.addCleanup(setattr, self.app, 'update', None)
+        with patch.object(self.app, 'notify') as notify:
+            self.app.start()
+            check(found)
+            notify.assert_not_called()
+            self.app.stop()
+            self.assertEqual(notify.call_count, 1)
+            check(found)
+            check(OSError('offline'))
+            self.assertEqual(notify.call_count, 1)
+            self.assertEqual(self.app.update, found)
+
     def test_settings_and_login_paths_with_spaces(self):
         self.app.settings['clock'] = True
         self.app.save()
