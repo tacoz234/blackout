@@ -72,6 +72,8 @@ class Cover(Gtk.ApplicationWindow):
                          GtkLayerShell.Edge.LEFT, GtkLayerShell.Edge.RIGHT):
                 GtkLayerShell.set_anchor(self, edge, True)
             GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.NONE)
+            self.keyboard_requested = False
+            self.connect('focus-in-event', self.release_exclusive_keyboard)
         else:
             self.fullscreen_on_monitor(self.get_screen(), index)
 
@@ -116,10 +118,20 @@ class Cover(Gtk.ApplicationWindow):
             self.owner.stop()
         else:
             if self.layer_shell:
-                GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.EXCLUSIVE)
+                # Only the first click has to ask; after that the compositor focuses on click.
+                if not self.keyboard_requested:
+                    self.keyboard_requested = True
+                    GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.EXCLUSIVE)
             else:
                 self.present()
         return True
+
+    def release_exclusive_keyboard(self, *_):
+        # Keep the focus just given, but let a click on another monitor take the keyboard back.
+        # Compositors with an older layer-shell only know exclusive focus.
+        if self.keyboard_requested and GtkLayerShell.get_protocol_version() >= 4:
+            GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.ON_DEMAND)
+        return False
 
     def motion(self, _window, event):
         position = (event.x_root, event.y_root)
