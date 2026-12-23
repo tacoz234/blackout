@@ -12,7 +12,7 @@ enum Settings {
 
     static func register() {
         d.register(defaults: ["keepAwake": true, "exitOnInput": false, "clockOnMove": false, "clock24Hour": false,
-                              "endOnLock": true, "timerMinutes": 0, "excludedDisplays": [String](),
+                              "endOnLock": true, "timerMinutes": 0, "hotkey": Hotkey.choices[0].label, "excludedDisplays": [String](),
                               "autoUpdate": true])
     }
 
@@ -23,6 +23,7 @@ enum Settings {
     static var endOnLock: Bool { get { d.bool(forKey: "endOnLock") } set { d.set(newValue, forKey: "endOnLock") } }
     static var autoUpdate: Bool { get { d.bool(forKey: "autoUpdate") } set { d.set(newValue, forKey: "autoUpdate") } }
     static var timerMinutes: Int { get { d.integer(forKey: "timerMinutes") } set { d.set(newValue, forKey: "timerMinutes") } }
+    static var hotkey: String { get { d.string(forKey: "hotkey") ?? "" } set { d.set(newValue, forKey: "hotkey") } }
     static var excludedDisplays: Set<String> {
         get { Set(d.stringArray(forKey: "excludedDisplays") ?? []) }
         set { d.set(Array(newValue), forKey: "excludedDisplays") }
@@ -189,7 +190,8 @@ final class BlackoutController {
         if tookFocus { NSApp.activate(ignoringOtherApps: true) }
         buildWindows()
         setCursorHidden(true)
-        let hint = tookFocus || !Hotkey.isRegistered ? "Press escape to exit" : "Press ⌃⌥⌘B to exit"
+        let hint = tookFocus ? "Press escape to exit"
+            : Hotkey.isRegistered ? "Press \(Hotkey.current.label) to exit" : "Click here, then press escape to exit"
         primaryWindow?.flash(hint, font: .systemFont(ofSize: 28, weight: .medium), hold: 2.5)
         applyKeepAwake()
         resetTimer()
@@ -308,22 +310,43 @@ extension BlackoutController {
 
 // System-wide hotkey via Carbon, which needs no Accessibility permission.
 enum Hotkey {
+    struct Choice { let label: String; let key: Int; let carbon: Int; let menuKey: String; let menuModifiers: NSEvent.ModifierFlags }
+    static let off = "Off"
+    static let choices = [
+        Choice(label: "⌃⌥⌘B", key: kVK_ANSI_B, carbon: controlKey | optionKey | cmdKey,
+               menuKey: "b", menuModifiers: [.control, .option, .command]),
+        Choice(label: "⌃⌥⇧⌘B", key: kVK_ANSI_B, carbon: controlKey | optionKey | shiftKey | cmdKey,
+               menuKey: "b", menuModifiers: [.control, .option, .shift, .command]),
+        Choice(label: "⌃⇧F12", key: kVK_F12, carbon: controlKey | shiftKey,
+               menuKey: "\u{F70F}", menuModifiers: [.control, .shift]),   // NSF12FunctionKey
+        Choice(label: off, key: 0, carbon: 0, menuKey: "", menuModifiers: []),
+    ]
+    static var current: Choice { choices.first { $0.label == Settings.hotkey } ?? choices[0] }
+
     static var handler: (() -> Void)?
     private(set) static var isRegistered = false
     private static var ref: EventHotKeyRef?
 
-    static func register(_ handler: @escaping () -> Void) -> Bool {
+    static func install(_ handler: @escaping () -> Void) {
         self.handler = handler
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
             DispatchQueue.main.async { Hotkey.handler?() }
             return noErr
         }, 1, &spec, nil, nil)
+        apply()
+    }
+
+    // Registers the chosen hotkey in place of the previous one.
+    static func apply() {
+        if let old = ref { UnregisterEventHotKey(old) }
+        ref = nil
+        isRegistered = false
+        guard current.label != off else { return }
         let id = EventHotKeyID(signature: OSType(0x424C_4B54), id: 1)   // 'BLKT'
-        let status = RegisterEventHotKey(UInt32(kVK_ANSI_B), UInt32(cmdKey | optionKey | controlKey),
+        let status = RegisterEventHotKey(UInt32(current.key), UInt32(current.carbon),
                                          id, GetApplicationEventTarget(), 0, &ref)
         isRegistered = status == noErr
-        return isRegistered
     }
 }
 
@@ -551,7 +574,6 @@ final class StayOpenView: NSView {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let blackout = BlackoutController()
     var statusItem: NSStatusItem!
-    var hotkeyRegistered = false
     var availableUpdate: Updater.Release?
     var checkingForUpdate = false, updating = false
 
@@ -579,7 +601,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         statusItem.menu = menu
 
-        hotkeyRegistered = Hotkey.register { [weak self] in self?.blackout.toggle() }
+        Hotkey.install { [weak self] in self?.blackout.toggle() }
 
         // First check shortly after launch, then daily.
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in self?.checkForUpdates(manual: false) }
@@ -698,13 +720,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let toggle = ActionItem(blackout.isActive ? "End Blackout" : "Black Out Now") { [weak self] in
             self?.blackout.toggle()
         }
-        if hotkeyRegistered {
-            toggle.keyEquivalent = "b"
-            toggle.keyEquivalentModifierMask = [.control, .option, .command]
+        if Hotkey.isRegistered {
+            toggle.keyEquivalent = Hotkey.current.menuKey
+            toggle.keyEquivalentModifierMask = Hotkey.current.menuModifiers
         }
         menu.addItem(toggle)
-        if !hotkeyRegistered {
-            let warning = NSMenuItem(title: "⌃⌥⌘B is in use by another app", action: nil, keyEquivalent: "")
+        if !Hotkey.isRegistered && Hotkey.current.label != Hotkey.off {
+            let warning = NSMenuItem(title: "\(Hotkey.current.label) is in use by another app", action: nil, keyEquivalent: "")
             warning.isEnabled = false
             menu.addItem(warning)
         }
@@ -734,6 +756,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             })
         }
         menu.addItem(submenu("Auto-exit", timer))
+
+        let hotkeys = NSMenu()
+        for choice in Hotkey.choices {
+            hotkeys.addItem(ActionItem(choice.label, isOn: { Hotkey.current.label == choice.label }, stayOpen: true) {
+                Settings.hotkey = choice.label
+                Hotkey.apply()
+            })
+        }
+        menu.addItem(submenu("Hotkey", hotkeys))
         menu.addItem(.separator())
 
         menu.addItem(ActionItem("Keep Display Awake", isOn: { Settings.keepAwake }, stayOpen: true) { [weak self] in
