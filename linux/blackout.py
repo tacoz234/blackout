@@ -161,6 +161,7 @@ class Cover(Gtk.ApplicationWindow):
 class Blackout(Gtk.Application):
     def __init__(self, integrations=True, application_id=desktop.APP_ID):
         super().__init__(application_id=application_id, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.active = False  # Can be true with no covers while the only monitor is disconnected.
         self.covers = []
         self.controls = None
         self.desktop = None
@@ -231,7 +232,7 @@ class Blackout(Gtk.Application):
         return 0
 
     def status(self):
-        return {'running': True, 'version': updater.current_version(), 'active': bool(self.covers), 'windows': len(self.covers),
+        return {'running': True, 'version': updater.current_version(), 'active': self.active, 'windows': len(self.covers),
                 'monitors': self.display.get_n_monitors(), 'layer_shell': bool(GtkLayerShell and GtkLayerShell.is_supported()), 'background': not self.controls or not self.controls.get_visible(),
                 'autostart': desktop.AUTOSTART.exists(), 'shortcut': self.desktop.shortcut.state if self.desktop else None,
                 'tray': self.desktop.tray.state if self.desktop and self.desktop.tray else None,
@@ -255,47 +256,55 @@ class Blackout(Gtk.Application):
         return connector or f'{index}:{monitor.get_manufacturer() or ""}:{monitor.get_model() or "Display"}'
 
     def monitors_changed(self, *_):
-        active = bool(self.covers)
-        self.stop()
         self.build_menu()
         if self.desktop and self.desktop.tray:
             self.desktop.tray.set_menu(self.menu)
         if self.controls:
             self.controls.destroy()
             self.controls = None
-        if active:
-            self.start()
+        if self.active:
+            self.build_covers()
 
     def toggle(self):
-        self.stop() if self.covers else self.start()
+        self.stop() if self.active else self.start()
 
     def start(self):
-        if self.covers:
+        if self.active or not self.monitors():
             return
-        monitors = self.monitors()
-        chosen = [(i, m) for i, m in enumerate(monitors) if self.monitor_key(m, i) not in self.settings['excluded']]
-        if not chosen:
-            chosen = list(enumerate(monitors))
-        if not chosen:
-            return
+        self.active = True
         if self.controls:
             self.controls.hide()
         self.started_at = time.monotonic()
-        partial = len(chosen) < len(monitors)
-        for index, _monitor in chosen:
-            window = Cover(self, index, partial)
-            self.covers.append(window)
-            window.show_all()
+        partial = self.build_covers()
         self.covers[0].flash('Press Ctrl+Alt+B to exit' if partial else 'Press Escape to exit')
         self.apply_awake()
         self.reset_timer()
         self.refresh_menu()
 
+    def build_covers(self):
+        """Cover the chosen monitors, replacing any existing covers. Returns whether some stay visible."""
+        self.dispose_covers()
+        monitors = self.monitors()
+        chosen = [(i, m) for i, m in enumerate(monitors) if self.monitor_key(m, i) not in self.settings['excluded']]
+        if not chosen:
+            chosen = list(enumerate(monitors))
+        partial = len(chosen) < len(monitors)
+        for index, _monitor in chosen:
+            window = Cover(self, index, partial)
+            self.covers.append(window)
+            window.show_all()
+        return partial
+
+    def dispose_covers(self):
+        for window in self.covers:
+            window.dispose()
+        self.covers.clear()
+
     def reset_timer(self):
         if self.auto_exit:
             GLib.source_remove(self.auto_exit)
             self.auto_exit = None
-        if self.covers and self.settings['minutes']:
+        if self.active and self.settings['minutes']:
             self.auto_exit = GLib.timeout_add_seconds(self.settings['minutes'] * 60, self.auto_stop)
 
     def auto_stop(self):
@@ -305,12 +314,11 @@ class Blackout(Gtk.Application):
 
     def apply_awake(self):
         if self.desktop:
-            self.desktop.keep_awake(bool(self.covers) and self.settings['awake'])
+            self.desktop.keep_awake(self.active and self.settings['awake'])
 
     def stop(self):
-        for window in self.covers:
-            window.dispose()
-        self.covers.clear()
+        self.active = False
+        self.dispose_covers()
         self.reset_timer()
         self.apply_awake()
         self.refresh_menu()
@@ -365,9 +373,8 @@ class Blackout(Gtk.Application):
         if not check.get_active():
             self.settings['excluded'].append(key)
         self.save()
-        if self.covers:
-            self.stop()
-            self.start()
+        if self.active:
+            self.build_covers()
         self.refresh_menu()
 
     def set_minutes(self, _item, minutes):
@@ -435,7 +442,7 @@ class Blackout(Gtk.Application):
         self.refresh_menu()
 
     def refresh_menu(self):
-        self.toggle_item.set_label('End blackout' if self.covers else 'Black out now')
+        self.toggle_item.set_label('End blackout' if self.active else 'Black out now')
         self.update_item.set_visible(self.update is not None)
         self.update_item.set_label('Downloading update…' if self.update_busy else
                                    ('Update to Blackout ' + self.update['version'] if self.update else 'Update Blackout'))

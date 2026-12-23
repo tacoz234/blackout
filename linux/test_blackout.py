@@ -101,6 +101,21 @@ class Behavior(unittest.TestCase):
                 self.assertTrue(window.end_event())
             self.assertFalse(self.app.covers, action)
 
+    def test_layer_shell_click_does_not_hold_the_keyboard(self):
+        modes = []
+        shell = types.SimpleNamespace(KeyboardMode=types.SimpleNamespace(EXCLUSIVE='exclusive', ON_DEMAND='on-demand'),
+                                      get_protocol_version=lambda: 4, set_keyboard_mode=lambda _window, mode: modes.append(mode))
+        self.app.start()
+        window = self.app.covers[0]
+        window.layer_shell, window.keyboard_requested = True, False
+        with patch.object(blackout, 'GtkLayerShell', shell):
+            window.release_exclusive_keyboard()
+            self.assertEqual(modes, [])
+            window.clicked(window, None)
+            window.release_exclusive_keyboard()
+            window.clicked(window, None)
+        self.assertEqual(modes, ['exclusive', 'on-demand'])
+
     def test_modifier_alone_does_not_count_as_any_key(self):
         self.app.settings['input'] = True
         self.app.start()
@@ -207,6 +222,21 @@ class Behavior(unittest.TestCase):
         self.assertTrue(all(window not in old for window in self.app.covers))
         self.assertTrue(all(not window.timers for window in old))
 
+    def test_monitor_change_keeps_auto_exit_timer(self):
+        self.app.settings['minutes'] = 15
+        self.app.start()
+        timer = self.app.auto_exit
+        self.app.monitors_changed()
+        self.assertEqual(self.app.auto_exit, timer)
+
+    def test_blackout_resumes_when_the_only_monitor_returns(self):
+        self.app.start()
+        with patch.object(self.app, 'monitors', return_value=[]):
+            self.app.monitors_changed()
+        self.assertFalse(self.app.covers)
+        self.app.monitors_changed()
+        self.assertTrue(self.app.covers)
+
     def test_settings_and_login_paths_with_spaces(self):
         self.app.settings['clock'] = True
         self.app.save()
@@ -243,6 +273,17 @@ class Behavior(unittest.TestCase):
             subprocess.run(['xdotool', 'key', 'ctrl+alt+b'], check=True)
             drain(0.1)
             self.assertFalse(self.app.covers)
+            # Holding the keys long enough to auto-repeat still counts as one press.
+            toggles = []
+            shortcut.toggle = lambda: toggles.append(1)
+            subprocess.run(['xdotool', 'keydown', 'ctrl', 'keydown', 'alt', 'keydown', 'b'], check=True)
+            drain(1.2)
+            subprocess.run(['xdotool', 'keyup', 'b', 'keyup', 'alt', 'keyup', 'ctrl'], check=True)
+            drain(0.1)
+            self.assertEqual(len(toggles), 1)
+            subprocess.run(['xdotool', 'key', 'ctrl+alt+b'], check=True)
+            drain(0.1)
+            self.assertEqual(len(toggles), 2)
         finally:
             shortcut.close()
 
