@@ -273,7 +273,7 @@ static class Updater
         return path;
     }
 
-    static Version Parse(string v)
+    internal static Version Parse(string v)
     {
         Version parsed;
         return Version.TryParse(v.Split('-', '+')[0], out parsed) ? parsed : new Version(0, 0);

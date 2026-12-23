@@ -67,7 +67,7 @@ jobs:
         shell: pwsh
         run: |
           $v = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $Matches[1] } else { "0.0.0-$($env:GITHUB_SHA.Substring(0,7))" }
-          ./windows/build.ps1 -Version $v -Package -Installer
+          ./windows/build.ps1 -Version $v -Test -Package -Installer
       - uses: actions/upload-artifact@v4
         with:
           name: windows

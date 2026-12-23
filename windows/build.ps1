@@ -2,8 +2,9 @@
 #   -Version 1.2.3   stamp a version (default 0.0.0-dev)
 #   -Package         also write dist\Blackout-<version>-windows.zip
 #   -Installer       also write dist\Blackout-<version>-windows-setup.exe (needs Inno Setup 6)
+#   -Test            build and run the logic tests
 #   -Install         copy to %LOCALAPPDATA%\Programs\Blackout and add a Start Menu shortcut
-param([string]$Version = '0.0.0-dev', [switch]$Package, [switch]$Installer, [switch]$Install)
+param([string]$Version = '0.0.0-dev', [switch]$Package, [switch]$Installer, [switch]$Install, [switch]$Test)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
@@ -24,6 +25,14 @@ $numeric = ($Version -split '[-+]')[0]
     /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:System.IO.Compression.dll /out:Blackout.exe Blackout.cs build\AssemblyInfo.cs
 if ($LASTEXITCODE -ne 0) { throw "Compilation failed" }
 Write-Host "Built $PSScriptRoot\Blackout.exe ($Version)"
+
+if ($Test) {
+    & $csc /nologo /target:exe /codepage:65001 /main:Tests /r:System.Windows.Forms.dll /r:System.Drawing.dll `
+        /r:System.Web.Extensions.dll /r:System.IO.Compression.dll /out:build\Tests.exe Blackout.cs Tests.cs build\AssemblyInfo.cs
+    if ($LASTEXITCODE -ne 0) { throw "Test compilation failed" }
+    & .\build\Tests.exe
+    if ($LASTEXITCODE -ne 0) { throw "Tests failed" }
+}
 
 if ($Package) {
     $dist = Join-Path (Split-Path $PSScriptRoot) dist
