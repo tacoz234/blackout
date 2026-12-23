@@ -1,0 +1,4 @@
+Blackout 0.0.0-fixture
+abababababababababababababababababababababababababababababababab  Blackout-0.0.0-fixture-linux.tar.gz
+cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd  Blackout-0.0.0-fixture-macos.dmg
+efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef  Blackout-0.0.0-fixture-windows-setup.exe

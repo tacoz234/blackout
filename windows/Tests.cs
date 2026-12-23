@@ -100,14 +100,24 @@ static class Tests
         string hash;
         using (var sha = SHA256.Create()) hash = BitConverter.ToString(sha.ComputeHash(File.ReadAllBytes(zip))).Replace("-", "").ToLower();
 
-        var release = new Updater.Release { Version = "0.0.0-test-" + Guid.NewGuid().ToString("N"), Url = new Uri(zip).AbsoluteUri };
-        Check(Throws<InvalidDataException>(() => Updater.Download(release)), "missing hash is refused");
-        release.Sha256 = new string('0', 64);
-        Check(Throws<InvalidDataException>(() => Updater.Download(release)), "wrong hash is refused");
-        release.Sha256 = hash;
-        var downloaded = Updater.Download(release);
+        var name = "Blackout-test-" + Guid.NewGuid().ToString("N") + ".zip";
+        var url = new Uri(zip).AbsoluteUri;
+        Check(Throws<InvalidDataException>(() => Updater.Fetch(url, name, new string('0', 64))), "wrong hash is refused");
+        var downloaded = Updater.Fetch(url, name, hash);
         Check(File.Exists(downloaded), "matching hash is accepted");
         File.Delete(downloaded);
+
+        const string version = "0.0.0-fixture", asset = "Blackout-0.0.0-fixture-windows-setup.exe";
+        var manifest = File.ReadAllBytes(@"..\release\fixture\checksums.txt");
+        var signature = File.ReadAllText(@"..\release\fixture\checksums.txt.sig");
+        Check(Updater.SignedHash(manifest, signature, version, asset).StartsWith("efef"), "signed checksums are accepted");
+        Check(Throws<InvalidDataException>(() => Updater.SignedHash(manifest, signature, "9.0.0", asset)), "another version's signature is refused");
+        Check(Throws<InvalidDataException>(() => Updater.SignedHash(manifest, signature, version, "other.exe")), "unlisted file is refused");
+        Check(Throws<InvalidDataException>(() => Updater.SignedHash(manifest, "junk!", version, asset)), "malformed signature is refused");
+        var tampered = (byte[])manifest.Clone();
+        tampered[30] ^= 1;
+        Check(Throws<InvalidDataException>(() => Updater.SignedHash(tampered, signature, version, asset)), "tampered checksums are refused");
+        Check(Throws<InvalidDataException>(() => Updater.Download(new Updater.Release { Version = version, Asset = asset, Url = url })), "unsigned release is refused");
 
         var exe = Path.Combine(dir, "Blackout.exe");
         File.WriteAllText(exe, "old");

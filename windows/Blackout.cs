@@ -171,7 +171,10 @@ static class Updater
 {
     const string LatestRelease = "https://api.github.com/repos/tacoz234/blackout/releases/latest";
 
-    public sealed class Release { public string Version, Url, Sha256; }
+    public sealed class Release { public string Version, Asset, Url, ManifestUrl, SignatureUrl; }
+
+    // Public half of the release signing key (DER). The private half is kept off GitHub; see release/sign.ps1.
+    const string PublicKey = "MIIBigKCAYEAwv3KSwgymwW/4W33SvpxeWWb4hwbfLPFryk9nS+MngJz019OKn4VRtSeLbQUBENymLjAHShSQ7RTH7ckggdd28ZIMV8BDJ+2p05m+wU/yAZ1pUwKLtXvLpknPfD1bg0EYp7UaWjpmbeB0dE7BHZ2NAn2ukdoMFzAJm0hYOY2cGa6mUr5/h4vj3SlnCZvlj9CaOg3e8fPv8NeMceCHI/oJqncDwgTKLwM5iyQ8e3p3EoSfTpIrPgQnyK17LLCb2f3HmMAxP77VjNvhLNkVqj+BMXn2skAYN36V6PiboQ6rt5Kurn1AxT+n2yDUPKbcsGV01aK3Lrti6UaQ7X/wW0ELVN7roWFolCyzYz7ljpf28R57dsou/uHT6aaB5QWWInxK5jppf/qO93w0CeFMgusZSuixXGJ6vHDfWVWCb1Zx/RQRzbsc6aEboDyUePhmGPHjxB2au694b8ZPfGIKHGiX4dhcL3bofowf/2GVDLjm3V8lSqGtdL0W6mxv+8cobWlAgMBAAE=";
 
     public static string Current { get { return Application.ProductVersion; } }
 
@@ -236,36 +239,61 @@ static class Updater
         var release = (IDictionary<string, object>)new JavaScriptSerializer().DeserializeObject(json);
         var version = ((string)release["tag_name"]).TrimStart('v');
         if (Parse(version) <= Parse(Current)) return null;
+        var urls = new Dictionary<string, string>();
         foreach (IDictionary<string, object> asset in (IEnumerable)release["assets"])
-        {
-            if (!((string)asset["name"]).EndsWith(AssetSuffix, StringComparison.OrdinalIgnoreCase)) continue;
-            object digest;
-            asset.TryGetValue("digest", out digest);
-            var d = digest as string;
-            return new Release
-            {
-                Version = version,
-                Url = (string)asset["browser_download_url"],
-                Sha256 = d != null && d.StartsWith("sha256:") ? d.Substring(7) : null,
-            };
-        }
-        return null;
+            urls[(string)asset["name"]] = (string)asset["browser_download_url"];
+        var found = new Release { Version = version, Asset = "Blackout-" + version + AssetSuffix };
+        if (!urls.TryGetValue(found.Asset, out found.Url)) return null;
+        urls.TryGetValue("Blackout-" + version + "-checksums.txt", out found.ManifestUrl);
+        urls.TryGetValue("Blackout-" + version + "-checksums.txt.sig", out found.SignatureUrl);
+        return found;
     }
 
-    // Downloads the installer (or portable zip) to a temp folder, checks it against GitHub's hash, and returns its path.
+    // Returns the hash that the signed checksum list gives for a file, or throws if the list isn't genuine.
+    // GitHub's own hashes only catch corruption: whoever can replace a release can replace those too.
+    internal static string SignedHash(byte[] manifest, string signature, string version, string asset)
+    {
+        var der = Convert.FromBase64String(PublicKey);
+        var key = new RSAParameters { Modulus = der.Skip(9).Take(384).ToArray(), Exponent = new byte[] { 1, 0, 1 } };
+        bool genuine;
+        using (var rsa = new RSACryptoServiceProvider())
+        {
+            rsa.PersistKeyInCsp = false;
+            rsa.ImportParameters(key);
+            try { genuine = rsa.VerifyData(manifest, "SHA256", Convert.FromBase64String(signature.Trim())); }
+            catch (FormatException) { genuine = false; }
+        }
+        var lines = System.Text.Encoding.ASCII.GetString(manifest).Split('\n');
+        if (!genuine || lines[0] != "Blackout " + version)
+            throw new InvalidDataException("The update's signature isn't valid, so it wasn't installed.");
+        var line = lines.FirstOrDefault(l => l.Length > 66 && l.Substring(64) == "  " + asset);
+        if (line == null) throw new InvalidDataException("The signed release doesn't include " + asset + ".");
+        return line.Substring(0, 64);
+    }
+
+    // Downloads the installer (or portable zip) to a temp folder, checks it against the signed hash, and returns its path.
     public static string Download(Release release)
+    {
+        if (release.ManifestUrl == null || release.SignatureUrl == null)
+            throw new InvalidDataException("This release isn't signed, so it wasn't installed.");
+        byte[] manifest;
+        string signature;
+        using (var c = Client()) manifest = c.DownloadData(release.ManifestUrl);
+        using (var c = Client()) signature = c.DownloadString(release.SignatureUrl);
+        return Fetch(release.Url, release.Asset, SignedHash(manifest, signature, release.Version, release.Asset));
+    }
+
+    internal static string Fetch(string url, string name, string sha256)
     {
         var dir = Path.Combine(Path.GetTempPath(), "Blackout-update");
         Directory.CreateDirectory(dir);
-        var path = Path.Combine(dir, "Blackout-" + release.Version + AssetSuffix);
-        if (string.IsNullOrEmpty(release.Sha256))
-            throw new InvalidDataException("GitHub didn't publish a hash for this release, so it can't be verified.");
-        using (var c = Client()) c.DownloadFile(release.Url, path);
+        var path = Path.Combine(dir, name);
+        using (var c = Client()) c.DownloadFile(url, path);
         string actual;
         using (var sha = SHA256.Create())
         using (var f = File.OpenRead(path))
             actual = BitConverter.ToString(sha.ComputeHash(f)).Replace("-", "");
-        if (!actual.Equals(release.Sha256, StringComparison.OrdinalIgnoreCase))
+        if (!actual.Equals(sha256, StringComparison.OrdinalIgnoreCase))
         {
             File.Delete(path);
             throw new InvalidDataException("The download was corrupted. Try again later.");

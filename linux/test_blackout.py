@@ -244,7 +244,7 @@ class Behavior(unittest.TestCase):
                 self.assertEqual(self.app.exit_hint(True), expected)
 
     def test_updates_are_announced_once_and_not_during_blackout(self):
-        found = {'version': '9.0.0', 'url': '', 'sha256': ''}
+        found = {'version': '9.0.0'}
         def check(result):
             with patch.object(updater, 'find_newer', side_effect=[result]):
                 self.app.check_updates()
@@ -328,15 +328,32 @@ class Updates(unittest.TestCase):
                 archive.addfile(member, io.BytesIO(contents))
         return buffer.getvalue()
 
-    def test_find_newer_and_require_digest(self):
-        release = {'tag_name': 'v9.0.0', 'assets': [{'name': 'Blackout-9.0.0-linux.tar.gz',
-            'browser_download_url': 'https://example.com/app', 'digest': 'sha256:' + 'a' * 64}]}
-        with patch.object(updater, 'fetch', return_value=json.dumps(release).encode()):
-            self.assertEqual(updater.find_newer()['version'], '9.0.0')
-        release['assets'][0]['digest'] = None
-        with patch.object(updater, 'fetch', return_value=json.dumps(release).encode()):
-            with self.assertRaisesRegex(ValueError, 'SHA-256'):
-                updater.find_newer()
+    def release(self):
+        return {'version': '9.0.0', 'asset': 'Blackout-9.0.0-linux.tar.gz', 'url': 'https://example.com/app',
+                'manifest_url': 'https://example.com/sums', 'signature_url': 'https://example.com/sig'}
+
+    def test_find_newer_and_require_signature(self):
+        names = ['Blackout-9.0.0-linux.tar.gz', 'Blackout-9.0.0-checksums.txt', 'Blackout-9.0.0-checksums.txt.sig']
+        response = {'tag_name': 'v9.0.0', 'assets': [{'name': name, 'browser_download_url': 'https://example.com/' + name} for name in names]}
+        with patch.object(updater, 'fetch', return_value=json.dumps(response).encode()):
+            found = updater.find_newer()
+        self.assertEqual((found['version'], found['signature_url']), ('9.0.0', 'https://example.com/' + names[2]))
+        del response['assets'][1:]
+        with patch.object(updater, 'fetch', return_value=json.dumps(response).encode()):
+            unsigned = updater.find_newer()
+        with self.assertRaisesRegex(ValueError, "isn't signed"):
+            updater.install(unsigned, '/nonexistent')
+
+    def test_signed_checksums(self):
+        fixture = Path(__file__).resolve().parent.parent / 'release/fixture'
+        manifest, signature = (fixture / 'checksums.txt').read_bytes(), (fixture / 'checksums.txt.sig').read_bytes()
+        version, asset = '0.0.0-fixture', 'Blackout-0.0.0-fixture-linux.tar.gz'
+        self.assertEqual(updater.signed_hash(manifest, signature, version, asset), 'ab' * 32)
+        for bad in [(manifest.replace(b'ab', b'aa', 1), signature, version, asset), (manifest, b'junk!', version, asset),
+                    (manifest, b'A' * 512, version, asset), (manifest, signature, '9.0.0', asset),
+                    (manifest, signature, version, 'other.tar.gz')]:
+            with self.subTest(bad=bad[1:]), self.assertRaises(ValueError):
+                updater.signed_hash(*bad)
 
     def test_verified_update_and_reject_corruption_unsafe_members(self):
         import hashlib
@@ -346,9 +363,9 @@ class Updates(unittest.TestCase):
                 destination.mkdir()
                 (destination / 'VERSION').write_text('1.0.0')
                 data = self.archive(version='8.0.0' if mode == 'wrong-version' else '9.0.0', malicious=mode == 'symlink')
-                release = {'version': '9.0.0', 'url': 'https://example.com/app',
-                           'sha256': '0' * 64 if mode == 'corrupt' else hashlib.sha256(data).hexdigest()}
-                with patch.object(updater, 'fetch', return_value=data):
+                release = self.release()
+                expected = '0' * 64 if mode == 'corrupt' else hashlib.sha256(data).hexdigest()
+                with patch.object(updater, 'fetch', return_value=data), patch.object(updater, 'signed_hash', return_value=expected):
                     if mode == 'valid':
                         updater.install(release, destination)
                         self.assertEqual((destination / 'VERSION').read_text().strip(), '9.0.0')
@@ -364,13 +381,14 @@ class Updates(unittest.TestCase):
             destination.mkdir()
             (destination / 'VERSION').write_text('1.0.0')
             data = self.archive()
-            release = {'version': '9.0.0', 'url': 'https://example.com/app', 'sha256': hashlib.sha256(data).hexdigest()}
+            release = self.release()
+            expected = hashlib.sha256(data).hexdigest()
             original = Path.rename
             def rename(path, target):
                 if path.name == 'new':
                     raise OSError('Simulated disk failure')
                 return original(path, target)
-            with patch.object(updater, 'fetch', return_value=data), patch.object(Path, 'rename', rename):
+            with patch.object(updater, 'fetch', return_value=data), patch.object(updater, 'signed_hash', return_value=expected), patch.object(Path, 'rename', rename):
                 with self.assertRaises(OSError):
                     updater.install(release, destination)
             self.assertEqual((destination / 'VERSION').read_text(), '1.0.0')

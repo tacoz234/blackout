@@ -3,6 +3,7 @@ import Carbon.HIToolbox
 import ColorSync
 import CryptoKit
 import IOKit.pwr_mgt
+import Security
 
 // Pure-black, truly full-screen blackout for OLED displays.
 // Lives in the menu bar; ⌃⌥⌘B toggles the blackout, Escape ends it.
@@ -387,7 +388,10 @@ enum LoginItem {
 
 // Finds newer releases on GitHub and installs them over this copy of the app.
 enum Updater {
-    struct Release { let version: String; let url: URL; let sha256: String? }
+    struct Release { let version, asset: String; let url: URL; let manifest, signature: URL? }
+
+    // Public half of the release signing key (DER). The private half is kept off GitHub; see release/sign.ps1.
+    private static let publicKey = "MIIBigKCAYEAwv3KSwgymwW/4W33SvpxeWWb4hwbfLPFryk9nS+MngJz019OKn4VRtSeLbQUBENymLjAHShSQ7RTH7ckggdd28ZIMV8BDJ+2p05m+wU/yAZ1pUwKLtXvLpknPfD1bg0EYp7UaWjpmbeB0dE7BHZ2NAn2ukdoMFzAJm0hYOY2cGa6mUr5/h4vj3SlnCZvlj9CaOg3e8fPv8NeMceCHI/oJqncDwgTKLwM5iyQ8e3p3EoSfTpIrPgQnyK17LLCb2f3HmMAxP77VjNvhLNkVqj+BMXn2skAYN36V6PiboQ6rt5Kurn1AxT+n2yDUPKbcsGV01aK3Lrti6UaQ7X/wW0ELVN7roWFolCyzYz7ljpf28R57dsou/uHT6aaB5QWWInxK5jppf/qO93w0CeFMgusZSuixXGJ6vHDfWVWCb1Zx/RQRzbsc6aEboDyUePhmGPHjxB2au694b8ZPfGIKHGiX4dhcL3bofowf/2GVDLjm3V8lSqGtdL0W6mxv+8cobWlAgMBAAE="
 
     struct UpdateError: LocalizedError {
         let errorDescription: String?
@@ -397,7 +401,7 @@ enum Updater {
     private struct Latest: Decodable {
         let tag_name: String
         let assets: [Asset]
-        struct Asset: Decodable { let name: String; let browser_download_url: URL; let digest: String? }
+        struct Asset: Decodable { let name: String; let browser_download_url: URL }
     }
 
     static let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0-dev"
@@ -417,16 +421,16 @@ enum Updater {
                 }
                 let latest = try JSONDecoder().decode(Latest.self, from: data)
                 let version = latest.tag_name.hasPrefix("v") ? String(latest.tag_name.dropFirst()) : latest.tag_name
-                guard isNewer(version, than: current),
-                      let asset = latest.assets.first(where: { $0.name.hasSuffix("-macos.dmg") }) else { return nil }
-                let sha256 = asset.digest.flatMap { $0.hasPrefix("sha256:") ? String($0.dropFirst(7)) : nil }
-                return Release(version: version, url: asset.browser_download_url, sha256: sha256)
+                func url(_ name: String) -> URL? { latest.assets.first { $0.name == name }?.browser_download_url }
+                let asset = "Blackout-\(version)-macos.dmg", manifest = "Blackout-\(version)-checksums.txt"
+                guard isNewer(version, than: current), let download = url(asset) else { return nil }
+                return Release(version: version, asset: asset, url: download, manifest: url(manifest), signature: url(manifest + ".sig"))
             }
             DispatchQueue.main.async { done(result) }
         }.resume()
     }
 
-    // Downloads the disk image, checks it against GitHub's hash, swaps the new app in for this one,
+    // Downloads the disk image, checks it against the signed hash, swaps the new app in for this one,
     // and relaunches. On success the app quits; `failed` is called on the main queue otherwise.
     static func install(_ release: Release, failed: @escaping (Error) -> Void) {
         let app = Bundle.main.bundleURL
@@ -435,11 +439,34 @@ enum Updater {
             failed(UpdateError("Move Blackout to your Applications folder, open it from there, and try again."))
             return
         }
+        let fail = { (error: Error) in DispatchQueue.main.async { failed(error) } }
+        guard let manifestURL = release.manifest, let signatureURL = release.signature else {
+            fail(UpdateError("This release isn't signed, so it wasn't installed."))
+            return
+        }
+        get(manifestURL, failed: fail) { manifest in
+            get(signatureURL, failed: fail) { signature in
+                do {
+                    let hash = try signedHash(manifest: manifest, signature: signature, version: release.version, asset: release.asset)
+                    download(release, sha256: hash, over: app, failed: fail)
+                } catch { fail(error) }
+            }
+        }
+    }
+
+    private static func get(_ url: URL, failed: @escaping (Error) -> Void, done: @escaping (Data) -> Void) {
+        URLSession.shared.dataTask(with: url) { data, response, error in
+            if let data = data, (response as? HTTPURLResponse)?.statusCode == 200 { done(data) }
+            else { failed(error ?? UpdateError("The download failed.")) }
+        }.resume()
+    }
+
+    private static func download(_ release: Release, sha256: String, over app: URL, failed: @escaping (Error) -> Void) {
         URLSession.shared.downloadTask(with: release.url) { downloaded, _, error in
             do {
                 if let error = error { throw error }
                 guard let downloaded = downloaded else { throw UpdateError("The download failed.") }
-                try replace(app, with: downloaded, sha256: release.sha256)   // unmounts and cleans up before we quit
+                try replace(app, with: downloaded, sha256: sha256)   // unmounts and cleans up before we quit
 
                 // Wait for this copy to quit, then open the new one into the menu bar.
                 let relaunch = Process()
@@ -448,12 +475,12 @@ enum Updater {
                 try relaunch.run()
                 DispatchQueue.main.async { NSApp.terminate(nil) }
             } catch {
-                DispatchQueue.main.async { failed(error) }
+                failed(error)
             }
         }.resume()
     }
 
-    private static func replace(_ app: URL, with downloaded: URL, sha256: String?) throws {
+    private static func replace(_ app: URL, with downloaded: URL, sha256: String) throws {
         let fm = FileManager.default
         // On the same volume as the app, so the final swap is a simple rename.
         let work = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: app, create: true)
@@ -469,12 +496,27 @@ enum Updater {
         _ = try fm.replaceItemAt(app, withItemAt: staged)
     }
 
-    static func verify(_ data: Data, sha256: String?) throws {
-        guard let expected = sha256 else {
-            throw UpdateError("GitHub didn't publish a hash for this release, so it can't be verified.")
+    // Returns the hash that the signed checksum list gives for a file, or throws if the list isn't genuine.
+    // GitHub's own hashes only catch corruption: whoever can replace a release can replace those too.
+    static func signedHash(manifest: Data, signature: Data, version: String, asset: String) throws -> String {
+        let attributes: [CFString: Any] = [kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeyClass: kSecAttrKeyClassPublic]
+        let text = String(decoding: signature, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let lines = String(decoding: manifest, as: UTF8.self).components(separatedBy: "\n")
+        guard let der = Data(base64Encoded: publicKey), let raw = Data(base64Encoded: text),
+              let key = SecKeyCreateWithData(der as CFData, attributes as CFDictionary, nil),
+              SecKeyVerifySignature(key, .rsaSignatureMessagePKCS1v15SHA256, manifest as CFData, raw as CFData, nil),
+              lines.first == "Blackout \(version)" else {
+            throw UpdateError("The update's signature isn't valid, so it wasn't installed.")
         }
+        guard let line = lines.first(where: { $0.dropFirst(64) == "  \(asset)" }) else {
+            throw UpdateError("The signed release doesn't include \(asset).")
+        }
+        return String(line.prefix(64))
+    }
+
+    static func verify(_ data: Data, sha256: String) throws {
         let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        guard actual == expected.lowercased() else { throw UpdateError("The download was corrupted. Try again later.") }
+        guard actual == sha256.lowercased() else { throw UpdateError("The download was corrupted. Try again later.") }
     }
 
     static func isNewer(_ a: String, than b: String) -> Bool {

@@ -76,7 +76,7 @@ been tested on a two-monitor setup, including a rotated display with fractional 
 Release archives named `Blackout-<version>-linux.tar.gz` contain the same source files;
 extract one and run `./linux/build.sh --install`. Package with
 `VERSION=1.2.0 ./linux/build.sh --package`. Linux updates require a per-user installation,
-verify GitHub's SHA-256 digest, replace the app with rollback on failure, and restart
+verify the release signature, replace the app with rollback on failure, and restart
 in the background. Development builds only check for updates when asked.
 
 To uninstall, disable **Start at login**, run `blackout --quit`, and remove
@@ -112,8 +112,8 @@ All saved between launches:
 
 Blackout checks GitHub for a new release shortly after it starts and once a day after that.
 When one is out, **Update to Blackout x.y.z** appears at the top of the tray/menu-bar menu (Windows also shows a notification).
-Click it and Blackout downloads the new version, checks it against the SHA-256 hash GitHub publishes for the release,
-installs it in place, and restarts. An update without a published hash is refused. Update notifications wait until a blackout ends. You can also choose **Check for updates** from the menu at any time.
+Click it and Blackout downloads the new version, checks that it was signed with the maintainer's release key (kept off GitHub),
+installs it in place, and restarts. An unsigned or altered update is refused. Update notifications wait until a blackout ends. You can also choose **Check for updates** from the menu at any time.
 The only network request is to the GitHub API for this repository's latest release; turn off
 **Check for updates automatically** to stop it. On macOS the app must be in a folder you can write to (like Applications).
 
@@ -160,10 +160,19 @@ These check settings, version comparison, and update verification without coveri
 
 ## Releases
 
-GitHub Actions builds all three platforms on every push and PR. To publish a release, push a version tag:
+GitHub Actions builds all three platforms on every push and PR. To publish a release, push a version tag, wait for CI to draft it, then sign and publish it:
 
 ```sh
 git tag v1.0.0 && git push origin v1.0.0
+powershell -ExecutionPolicy Bypass -File release\sign.ps1 -Version 1.0.0
 ```
+
+The script confirms that CI built every file from the tagged commit, asks before publishing, and adds a signed
+checksum list. Installed copies refuse updates without it. The signing key lives in the maintainer's Windows certificate
+store, never on GitHub. Back it up with `release\sign.ps1 -Backup D:\key.pfx`: if it is lost, installed copies can't update.
+Anyone can check that a download came from this source with `gh attestation verify <file> --repo tacoz234/blackout`.
+
+Forks should run `release\sign.ps1 -NewKey` after deleting `release/public-key.txt`, put the new public key and their
+repository name in the three apps and the script, and sign new files for `release/fixture`.
 
 For signed + notarized macOS builds, add the secrets listed at the top of `.github/workflows/build.yml`.

@@ -1,4 +1,6 @@
 """Release discovery and verified, rollback-safe per-user Linux updates."""
+import base64
+import binascii
 import hashlib
 import io
 import json
@@ -13,6 +15,8 @@ ROOT = Path(__file__).resolve().parent
 FILES = ('blackout.py', 'desktop.py', 'updater.py', 'VERSION')
 MAX_DOWNLOAD = 16 * 1024 * 1024
 API = 'https://api.github.com/repos/tacoz234/blackout/releases/latest'
+# Public half of the release signing key (DER). The private half is kept off GitHub; see release/sign.ps1.
+PUBLIC_KEY = 'MIIBigKCAYEAwv3KSwgymwW/4W33SvpxeWWb4hwbfLPFryk9nS+MngJz019OKn4VRtSeLbQUBENymLjAHShSQ7RTH7ckggdd28ZIMV8BDJ+2p05m+wU/yAZ1pUwKLtXvLpknPfD1bg0EYp7UaWjpmbeB0dE7BHZ2NAn2ukdoMFzAJm0hYOY2cGa6mUr5/h4vj3SlnCZvlj9CaOg3e8fPv8NeMceCHI/oJqncDwgTKLwM5iyQ8e3p3EoSfTpIrPgQnyK17LLCb2f3HmMAxP77VjNvhLNkVqj+BMXn2skAYN36V6PiboQ6rt5Kurn1AxT+n2yDUPKbcsGV01aK3Lrti6UaQ7X/wW0ELVN7roWFolCyzYz7ljpf28R57dsou/uHT6aaB5QWWInxK5jppf/qO93w0CeFMgusZSuixXGJ6vHDfWVWCb1Zx/RQRzbsc6aEboDyUePhmGPHjxB2au694b8ZPfGIKHGiX4dhcL3bofowf/2GVDLjm3V8lSqGtdL0W6mxv+8cobWlAgMBAAE='
 
 
 def current_version():
@@ -45,18 +49,54 @@ def find_newer():
     version = release['tag_name'].removeprefix('v')
     if release.get('draft') or release.get('prerelease') or version_tuple(version) <= version_tuple(current_version()):
         return None
-    for asset in release['assets']:
-        if asset['name'] == f'Blackout-{version}-linux.tar.gz':
-            digest = asset.get('digest') or ''
-            if not re.fullmatch('sha256:[0-9a-fA-F]{64}', digest):
-                raise ValueError('GitHub did not publish a SHA-256 digest for the Linux release')
-            return {'version': version, 'url': asset['browser_download_url'], 'sha256': digest[7:]}
-    return None
+    urls = {asset['name']: asset['browser_download_url'] for asset in release['assets']}
+    name = f'Blackout-{version}-linux.tar.gz'
+    if name not in urls:
+        return None
+    manifest = f'Blackout-{version}-checksums.txt'
+    return {'version': version, 'asset': name, 'url': urls[name],
+            'manifest_url': urls.get(manifest), 'signature_url': urls.get(manifest + '.sig')}
+
+
+def signature_valid(data, signature):
+    """RSA PKCS#1 v1.5 with SHA-256. Checking uses only public values, so plain integers are safe."""
+    modulus = base64.b64decode(PUBLIC_KEY)[9:393]
+    try:
+        signature = base64.b64decode(signature.strip(), validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    size, n = len(modulus), int.from_bytes(modulus, 'big')
+    value = int.from_bytes(signature, 'big')
+    if len(signature) != size or value >= n:
+        return False
+    suffix = b'\0' + bytes.fromhex('3031300d060960864801650304020105000420') + hashlib.sha256(data).digest()
+    expected = b'\0\1' + b'\xff' * (size - 2 - len(suffix)) + suffix
+    return pow(value, 65537, n).to_bytes(size, 'big') == expected
+
+
+def signed_hash(manifest, signature, version, asset):
+    """The hash the signed checksum list gives for a file.
+
+    GitHub's own hashes only catch corruption: whoever can replace a release can replace those too.
+    """
+    if not signature_valid(manifest, signature):
+        raise ValueError("The update's signature isn't valid")
+    lines = manifest.decode('ascii').split('\n')
+    if lines[0] != 'Blackout ' + version:
+        raise ValueError('The update signature is for another version')
+    for line in lines[1:]:
+        if line[64:] == '  ' + asset:
+            return line[:64]
+    raise ValueError(f"The signed release doesn't include {asset}")
 
 
 def install(release, destination):
+    if not release['manifest_url'] or not release['signature_url']:
+        raise ValueError("This release isn't signed")
+    expected = signed_hash(fetch(release['manifest_url'], 64 * 1024), fetch(release['signature_url'], 64 * 1024),
+                           release['version'], release['asset'])
     data = fetch(release['url'])
-    if hashlib.sha256(data).hexdigest().lower() != release['sha256'].lower():
+    if hashlib.sha256(data).hexdigest() != expected:
         raise ValueError('The update failed SHA-256 verification')
     destination = Path(destination)
     with tempfile.TemporaryDirectory(prefix='.blackout-update-', dir=destination.parent) as temporary:
