@@ -1,6 +1,7 @@
 #!/bin/sh
 # Builds Blackout.app (universal, macOS 12+).
 #   VERSION=1.2.3 ./build.sh   stamp a version (default 0.0.0-dev)
+#   ./build.sh --test          only build and run the logic tests
 #   ./build.sh --package       also write dist/Blackout-<version>-macos.dmg
 #   ./build.sh --install       also copy it to /Applications
 # Signing is ad-hoc unless SIGN_IDENTITY="Developer ID Application: ..." is set.
@@ -9,6 +10,11 @@
 set -e
 cd "$(dirname "$0")"
 VERSION="${VERSION:-0.0.0-dev}"
+if [ "$1" = --test ]; then
+  mkdir -p build
+  swiftc -D TESTING main.swift tests.swift -o build/tests
+  exec build/tests
+fi
 APP=Blackout.app
 PLIST="$APP/Contents/Info.plist"
 

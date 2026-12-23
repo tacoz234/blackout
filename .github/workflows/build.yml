@@ -49,6 +49,8 @@ jobs:
               --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --keychain "$KC"
             echo "NOTARY_PROFILE=blackout" >> "$GITHUB_ENV"
           fi
+      - name: Test
+        run: ./macos/build.sh --test
       - name: Build
         run: ./macos/build.sh --package
       - uses: actions/upload-artifact@v4
