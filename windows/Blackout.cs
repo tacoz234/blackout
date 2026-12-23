@@ -24,6 +24,7 @@ static class Settings
 {
     public static bool KeepAwake = true, ExitOnInput = false, ClockOnMove = false, Clock24Hour = false, EndOnLock = true, ShownTrayTip = false, AutoUpdate = true;
     public static int TimerMinutes = 0;
+    public static string Hotkey = HotkeyWindow.Choices[0];
     public static HashSet<string> ExcludedDisplays = new HashSet<string>();
 
     public static readonly int[] TimerChoices = { 0, 15, 30, 60, 120, 240 };
@@ -63,6 +64,7 @@ static class Settings
                     int minutes;
                     TimerMinutes = int.TryParse(v, out minutes) && TimerChoices.Contains(minutes) ? minutes : 0;
                     break;
+                case "Hotkey": Hotkey = HotkeyWindow.Choices.Contains(v) ? v : HotkeyWindow.Choices[0]; break;
                 case "ExcludedDisplays":
                     ExcludedDisplays = new HashSet<string>(v.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries));
                     break;
@@ -94,6 +96,7 @@ static class Settings
             "ShownTrayTip=" + B(ShownTrayTip),
             "AutoUpdate=" + B(AutoUpdate),
             "TimerMinutes=" + TimerMinutes,
+            "Hotkey=" + Hotkey,
             "ExcludedDisplays=" + string.Join("|", ExcludedDisplays),
         });
         if (File.Exists(FilePath)) File.Replace(temp, FilePath, null); else File.Move(temp, FilePath);
@@ -399,18 +402,34 @@ sealed class BlackForm : Form
 // Hidden window that receives the global hotkey.
 sealed class HotkeyWindow : NativeWindow, IDisposable
 {
-    const int WM_HOTKEY = 0x0312, MOD_ALT = 0x1, MOD_CONTROL = 0x2, MOD_NOREPEAT = 0x4000;
+    const int WM_HOTKEY = 0x0312, MOD_ALT = 0x1, MOD_CONTROL = 0x2, MOD_SHIFT = 0x4, MOD_NOREPEAT = 0x4000;
     [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr hWnd, int id, int mods, int vk);
     [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
+    // Ctrl+Alt is also AltGr, which types characters on some layouts (AltGr+B is { in Hungarian).
+    public const string Off = "Off";
+    public static readonly string[] Choices = { "Ctrl+Alt+B", "Ctrl+Alt+Shift+B", "Ctrl+Shift+F12", Off };
+
     readonly Action onPress;
-    public readonly bool Registered;
+    public bool Registered { get; private set; }
 
     public HotkeyWindow(Action onPress)
     {
         this.onPress = onPress;
         CreateHandle(new CreateParams());
-        Registered = RegisterHotKey(Handle, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, (int)Keys.B);
+    }
+
+    // Returns false if another app already owns the hotkey.
+    public bool Set(string choice)
+    {
+        if (Registered) UnregisterHotKey(Handle, 1);
+        Registered = false;
+        if (choice == Off) return true;
+        int mods = MOD_CONTROL | MOD_NOREPEAT;
+        if (choice.Contains("Alt+")) mods |= MOD_ALT;
+        if (choice.Contains("Shift+")) mods |= MOD_SHIFT;
+        Registered = RegisterHotKey(Handle, 1, mods, (int)(choice.EndsWith("F12") ? Keys.F12 : Keys.B));
+        return Registered;
     }
 
     protected override void WndProc(ref Message m)
@@ -459,9 +478,14 @@ sealed class Controller : ApplicationContext
             if (e.Reason == SessionSwitchReason.SessionLock && Settings.EndOnLock) Stop();
         };
         Settings.SaveFailed = message => tray.ShowBalloonTip(5000, "Couldn't save your settings", message, ToolTipIcon.Warning);
-        if (!hotkey.Registered)
-            tray.ShowBalloonTip(5000, "Blackout", "Ctrl+Alt+B is used by another app, so the hotkey is unavailable.", ToolTipIcon.Warning);
+        SetHotkey();
         Application.Idle += TrimOnceIdle;
+    }
+
+    void SetHotkey()
+    {
+        if (!hotkey.Set(Settings.Hotkey))
+            tray.ShowBalloonTip(5000, "Blackout", Settings.Hotkey + " is used by another app. Right-click the tray icon to choose another hotkey.", ToolTipIcon.Warning);
     }
 
     void TrimOnceIdle(object sender, EventArgs e)
@@ -489,7 +513,8 @@ sealed class Controller : ApplicationContext
         // never pulls focus from (and minimizes) a fullscreen game on the main one.
         bool coversAll = CoveredScreens().Length == Screen.AllScreens.Length;
         BuildForms(coversAll);
-        PrimaryForm().Flash(coversAll || !hotkey.Registered ? "Press escape to exit" : "Press Ctrl+Alt+B to exit",
+        PrimaryForm().Flash(coversAll ? "Press escape to exit"
+            : hotkey.Registered ? "Press " + Settings.Hotkey + " to exit" : "Click here, then press escape to exit",
             "Segoe UI", 28, 2.5);
         ApplyKeepAwake();
         ResetAutoExit();
@@ -510,7 +535,7 @@ sealed class Controller : ApplicationContext
             Settings.ShownTrayTip = true;
             Settings.Save();
             tray.ShowBalloonTip(5000, "Blackout is still running",
-                "Press Ctrl+Alt+B or click the tray icon to black out again. Right-click for options.", ToolTipIcon.None);
+                (hotkey.Registered ? "Press " + Settings.Hotkey + " or click" : "Click") + " the tray icon to black out again. Right-click for options.", ToolTipIcon.None);
         }
         else NotifyUpdate();
         TrimMemory();
@@ -667,7 +692,7 @@ sealed class Controller : ApplicationContext
         items.Add(new ToolStripSeparator());
 
         var toggle = new ToolStripMenuItem(active ? "End blackout" : "Black out now", null, (s, e) => { CloseMenu(); Toggle(); });
-        toggle.ShortcutKeyDisplayString = "Ctrl+Alt+B";
+        if (hotkey.Registered) toggle.ShortcutKeyDisplayString = Settings.Hotkey;
         toggle.Font = BoldMenuFont;
         items.Add(toggle);
         items.Add(new ToolStripSeparator());
@@ -707,6 +732,22 @@ sealed class Controller : ApplicationContext
             }) { Checked = Settings.TimerMinutes == minutes });
         }
         items.Add(timer);
+
+        var hotkeys = new ToolStripMenuItem("Hotkey");
+        KeepOpenOnClick(hotkeys.DropDown);
+        foreach (var c in HotkeyWindow.Choices)
+        {
+            var choice = c;
+            hotkeys.DropDownItems.Add(new ToolStripMenuItem(choice, null, (o, e) =>
+            {
+                foreach (ToolStripMenuItem other in hotkeys.DropDownItems) other.Checked = other == o;
+                Settings.Hotkey = choice;
+                Settings.Save();
+                SetHotkey();
+                toggle.ShortcutKeyDisplayString = hotkey.Registered ? choice : "";
+            }) { Checked = Settings.Hotkey == choice });
+        }
+        items.Add(hotkeys);
         items.Add(new ToolStripSeparator());
 
         items.Add(Option("Keep display awake", Settings.KeepAwake, v => { Settings.KeepAwake = v; ApplyKeepAwake(); }));
