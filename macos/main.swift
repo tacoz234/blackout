@@ -398,7 +398,10 @@ enum Updater {
                 defer { try? fm.removeItem(at: work) }
                 let dmg = work.appendingPathComponent("Blackout.dmg")
                 try fm.moveItem(at: downloaded, to: dmg)
-                if let expected = release.sha256 {
+                guard let expected = release.sha256 else {
+                    throw UpdateError("GitHub didn't publish a hash for this release, so it can't be verified.")
+                }
+                do {
                     let actual = SHA256.hash(data: try Data(contentsOf: dmg)).map { String(format: "%02x", $0) }.joined()
                     guard actual == expected.lowercased() else { throw UpdateError("The download was corrupted. Try again later.") }
                 }

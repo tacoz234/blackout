@@ -204,18 +204,17 @@ static class Updater
         var dir = Path.Combine(Path.GetTempPath(), "Blackout-update");
         Directory.CreateDirectory(dir);
         var path = Path.Combine(dir, "Blackout-" + release.Version + "-windows-setup.exe");
+        if (string.IsNullOrEmpty(release.Sha256))
+            throw new InvalidDataException("GitHub didn't publish a hash for this release, so it can't be verified.");
         using (var c = Client()) c.DownloadFile(release.Url, path);
-        if (release.Sha256 != null)
+        string actual;
+        using (var sha = SHA256.Create())
+        using (var f = File.OpenRead(path))
+            actual = BitConverter.ToString(sha.ComputeHash(f)).Replace("-", "");
+        if (!actual.Equals(release.Sha256, StringComparison.OrdinalIgnoreCase))
         {
-            string actual;
-            using (var sha = SHA256.Create())
-            using (var f = File.OpenRead(path))
-                actual = BitConverter.ToString(sha.ComputeHash(f)).Replace("-", "");
-            if (!actual.Equals(release.Sha256, StringComparison.OrdinalIgnoreCase))
-            {
-                File.Delete(path);
-                throw new InvalidDataException("The download was corrupted. Try again later.");
-            }
+            File.Delete(path);
+            throw new InvalidDataException("The download was corrupted. Try again later.");
         }
         return path;
     }
