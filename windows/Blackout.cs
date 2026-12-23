@@ -25,13 +25,26 @@ static class Settings
     public static int TimerMinutes = 0;
     public static HashSet<string> ExcludedDisplays = new HashSet<string>();
 
-    static readonly string FilePath = Path.Combine(
+    public static readonly int[] TimerChoices = { 0, 15, 30, 60, 120, 240 };
+    public static Action<string> SaveFailed = delegate { };
+
+    internal static string FilePath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Blackout", "settings.ini");
 
     public static void Load()
     {
-        if (!File.Exists(FilePath)) return;
-        foreach (var line in File.ReadAllLines(FilePath))
+        string[] lines;
+        try
+        {
+            if (!File.Exists(FilePath)) return;
+            lines = File.ReadAllLines(FilePath);
+        }
+        catch (Exception ex)
+        {
+            if (ex is IOException || ex is UnauthorizedAccessException) return;   // start with the defaults
+            throw;
+        }
+        foreach (var line in lines)
         {
             int i = line.IndexOf('=');
             if (i < 0) continue;
@@ -45,7 +58,10 @@ static class Settings
                 case "EndOnLock": EndOnLock = v == "1"; break;
                 case "ShownTrayTip": ShownTrayTip = v == "1"; break;
                 case "AutoUpdate": AutoUpdate = v == "1"; break;
-                case "TimerMinutes": int.TryParse(v, out TimerMinutes); break;
+                case "TimerMinutes": 
+                    int minutes;
+                    TimerMinutes = int.TryParse(v, out minutes) && TimerChoices.Contains(minutes) ? minutes : 0;
+                    break;
                 case "ExcludedDisplays":
                     ExcludedDisplays = new HashSet<string>(v.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries));
                     break;
@@ -55,8 +71,20 @@ static class Settings
 
     public static void Save()
     {
+        try { Write(); }
+        catch (Exception ex)
+        {
+            if (!(ex is IOException || ex is UnauthorizedAccessException)) throw;
+            SaveFailed(ex.Message);
+        }
+    }
+
+    // Written to a second file first, so an interrupted save can't leave half the settings.
+    static void Write()
+    {
         Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
-        File.WriteAllLines(FilePath, new[] {
+        var temp = FilePath + ".tmp";
+        File.WriteAllLines(temp, new[] {
             "KeepAwake=" + B(KeepAwake),
             "ExitOnInput=" + B(ExitOnInput),
             "ClockOnMove=" + B(ClockOnMove),
@@ -67,6 +95,7 @@ static class Settings
             "TimerMinutes=" + TimerMinutes,
             "ExcludedDisplays=" + string.Join("|", ExcludedDisplays),
         });
+        if (File.Exists(FilePath)) File.Replace(temp, FilePath, null); else File.Move(temp, FilePath);
     }
 
     static string B(bool b) { return b ? "1" : "0"; }
@@ -343,8 +372,6 @@ sealed class Controller : ApplicationContext
     [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
     [DllImport("kernel32.dll")] static extern bool SetProcessWorkingSetSize(IntPtr process, IntPtr min, IntPtr max);
 
-    static readonly int[] TimerChoices = { 0, 15, 30, 60, 120, 240 };
-
     readonly List<BlackForm> forms = new List<BlackForm>();
     readonly NotifyIcon tray;
     readonly HotkeyWindow hotkey;
@@ -374,6 +401,7 @@ sealed class Controller : ApplicationContext
         {
             if (e.Reason == SessionSwitchReason.SessionLock && Settings.EndOnLock) Stop();
         };
+        Settings.SaveFailed = message => tray.ShowBalloonTip(5000, "Couldn't save your settings", message, ToolTipIcon.Warning);
         if (!hotkey.Registered)
             tray.ShowBalloonTip(5000, "Blackout", "Ctrl+Alt+B is used by another app, so the hotkey is unavailable.", ToolTipIcon.Warning);
         Application.Idle += TrimOnceIdle;
@@ -594,7 +622,7 @@ sealed class Controller : ApplicationContext
 
         var timer = new ToolStripMenuItem("Auto-exit");
         KeepOpenOnClick(timer.DropDown);
-        foreach (var m in TimerChoices)
+        foreach (var m in Settings.TimerChoices)
         {
             int minutes = m;
             var label = minutes == 0 ? "Never" : minutes < 60 ? minutes + " minutes" : (minutes / 60) + (minutes == 60 ? " hour" : " hours");
