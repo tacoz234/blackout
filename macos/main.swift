@@ -416,25 +416,7 @@ enum Updater {
             do {
                 if let error = error { throw error }
                 guard let downloaded = downloaded else { throw UpdateError("The download failed.") }
-                let fm = FileManager.default
-                // On the same volume as the app, so the final swap is a simple rename.
-                let work = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: app, create: true)
-                defer { try? fm.removeItem(at: work) }
-                let dmg = work.appendingPathComponent("Blackout.dmg")
-                try fm.moveItem(at: downloaded, to: dmg)
-                guard let expected = release.sha256 else {
-                    throw UpdateError("GitHub didn't publish a hash for this release, so it can't be verified.")
-                }
-                do {
-                    let actual = SHA256.hash(data: try Data(contentsOf: dmg)).map { String(format: "%02x", $0) }.joined()
-                    guard actual == expected.lowercased() else { throw UpdateError("The download was corrupted. Try again later.") }
-                }
-                let mount = work.appendingPathComponent("mount")
-                try run("/usr/bin/hdiutil", "attach", dmg.path, "-nobrowse", "-readonly", "-mountpoint", mount.path)
-                defer { try? run("/usr/bin/hdiutil", "detach", mount.path, "-force") }
-                let staged = work.appendingPathComponent("Blackout.app")
-                try run("/usr/bin/ditto", mount.appendingPathComponent("Blackout.app").path, staged.path)
-                _ = try fm.replaceItemAt(app, withItemAt: staged)
+                try replace(app, with: downloaded, sha256: release.sha256)   // unmounts and cleans up before we quit
 
                 // Wait for this copy to quit, then open the new one into the menu bar.
                 let relaunch = Process()
@@ -446,6 +428,30 @@ enum Updater {
                 DispatchQueue.main.async { failed(error) }
             }
         }.resume()
+    }
+
+    private static func replace(_ app: URL, with downloaded: URL, sha256: String?) throws {
+        let fm = FileManager.default
+        // On the same volume as the app, so the final swap is a simple rename.
+        let work = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: app, create: true)
+        defer { try? fm.removeItem(at: work) }
+        let dmg = work.appendingPathComponent("Blackout.dmg")
+        try fm.moveItem(at: downloaded, to: dmg)
+        try verify(try Data(contentsOf: dmg), sha256: sha256)
+        let mount = work.appendingPathComponent("mount")
+        try run("/usr/bin/hdiutil", "attach", dmg.path, "-nobrowse", "-readonly", "-mountpoint", mount.path)
+        defer { try? run("/usr/bin/hdiutil", "detach", mount.path, "-force") }
+        let staged = work.appendingPathComponent("Blackout.app")
+        try run("/usr/bin/ditto", mount.appendingPathComponent("Blackout.app").path, staged.path)
+        _ = try fm.replaceItemAt(app, withItemAt: staged)
+    }
+
+    static func verify(_ data: Data, sha256: String?) throws {
+        guard let expected = sha256 else {
+            throw UpdateError("GitHub didn't publish a hash for this release, so it can't be verified.")
+        }
+        let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        guard actual == expected.lowercased() else { throw UpdateError("The download was corrupted. Try again later.") }
     }
 
     static func isNewer(_ a: String, than b: String) -> Bool {
