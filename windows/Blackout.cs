@@ -238,6 +238,11 @@ static class Updater
 sealed class BlackForm : Form
 {
     const int Gray = 153;
+    [DllImport("user32.dll")] static extern IntPtr CreateCursor(IntPtr instance, int xHot, int yHot, int width, int height, byte[] and, byte[] xor);
+    // Fully transparent. Set per window rather than with Cursor.Hide(), which would also hide
+    // the cursor over our tray menu and dialogs while another display is blacked out.
+    static readonly Cursor BlankCursor = new Cursor(CreateCursor(IntPtr.Zero, 0, 0, 32, 32,
+        Enumerable.Repeat((byte)0xFF, 128).ToArray(), new byte[128]));
     readonly Controller owner;
     readonly Label overlay;
     readonly Timer fadeTimer = new Timer { Interval = 16 };
@@ -252,6 +257,7 @@ sealed class BlackForm : Form
         StartPosition = FormStartPosition.Manual;
         Bounds = screen.Bounds;            // full bounds, incl. taskbar area
         BackColor = Color.Black;
+        Cursor = BlankCursor;
         TopMost = true;                    // above the taskbar and other windows
         ShowInTaskbar = false;
         KeyPreview = true;
@@ -380,7 +386,7 @@ sealed class Controller : ApplicationContext
     readonly Timer updateCheck = new Timer { Interval = 10000 };   // first check shortly after launch, then daily
     readonly SynchronizationContext ui = SynchronizationContext.Current;
     static readonly Font BoldMenuFont = new Font(SystemFonts.MenuFont, FontStyle.Bold);
-    bool active, cursorHidden, checkingForUpdate, updating;
+    bool active, checkingForUpdate, updating;
     Updater.Release availableUpdate;
     string notifiedVersion;
     DateTime startedAt;
@@ -435,7 +441,6 @@ sealed class Controller : ApplicationContext
         BuildForms(coversAll);
         PrimaryForm().Flash(coversAll || !hotkey.Registered ? "Press escape to exit" : "Press Ctrl+Alt+B to exit",
             "Segoe UI", 28, 2.5);
-        if (!cursorHidden) { Cursor.Hide(); cursorHidden = true; }   // only applies over our own windows
         ApplyKeepAwake();
         ResetAutoExit();
         startedAt = DateTime.Now;
@@ -449,7 +454,6 @@ sealed class Controller : ApplicationContext
         autoExit.Stop();
         foreach (var f in forms) f.Dispose();
         forms.Clear();
-        if (cursorHidden) { Cursor.Show(); cursorHidden = false; }
         ApplyKeepAwake();
         if (!Settings.ShownTrayTip)
         {
@@ -535,6 +539,7 @@ sealed class Controller : ApplicationContext
                 }
                 else if (manual)
                 {
+                    Stop();   // a dialog must never sit unseen behind a blackout
                     if (MessageBox.Show("Blackout " + found.Version + " is available (you have " + Updater.Current + ").\n\nInstall it now?",
                             "Blackout", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
                         InstallUpdate();
