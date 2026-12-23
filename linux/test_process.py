@@ -25,6 +25,11 @@ class ResidentProcess(unittest.TestCase):
                        XDG_CURRENT_DESKTOP='', XDG_SESSION_TYPE='x11', GDK_BACKEND='x11')
             subprocess.run([ROOT / 'linux/build.sh', '--install', '--autostart'], env=env, check=True, capture_output=True)
             command = home / '.local/bin/blackout'
+            # Nothing is running yet: these must answer and return, not start a resident copy.
+            for option in ('--status', '--stop', '--quit'):
+                output = subprocess.check_output([command, option], env=env, text=True, timeout=5)
+                if option == '--status':
+                    self.assertFalse(json.loads(output)['running'])
             with (home / 'app.log').open('w+') as log:
                 process = subprocess.Popen([command, '--background'], env=env, stdout=log, stderr=log)
                 try:
@@ -44,6 +49,7 @@ class ResidentProcess(unittest.TestCase):
                     def status():
                         return json.loads(run('--status'))
                     self.assertFalse(status()['active'])
+                    self.assertTrue(status()['running'])
                     self.assertTrue(status()['background'])
                     self.assertTrue(status()['autostart'])
                     for _ in range(2):

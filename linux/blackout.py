@@ -231,7 +231,7 @@ class Blackout(Gtk.Application):
         return 0
 
     def status(self):
-        return {'version': updater.current_version(), 'active': bool(self.covers), 'windows': len(self.covers),
+        return {'running': True, 'version': updater.current_version(), 'active': bool(self.covers), 'windows': len(self.covers),
                 'monitors': self.display.get_n_monitors(), 'layer_shell': bool(GtkLayerShell and GtkLayerShell.is_supported()), 'background': not self.controls or not self.controls.get_visible(),
                 'autostart': desktop.AUTOSTART.exists(), 'shortcut': self.desktop.shortcut.state if self.desktop else None,
                 'tray': self.desktop.tray.state if self.desktop and self.desktop.tray else None,
@@ -568,6 +568,15 @@ class Blackout(Gtk.Application):
         threading.Thread(target=worker, daemon=True).start()
 
 
+def is_running():
+    try:
+        return Gio.bus_get_sync(Gio.BusType.SESSION, None).call_sync(
+            'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'NameHasOwner',
+            GLib.Variant('(s)', (desktop.APP_ID,)), None, Gio.DBusCallFlags.NONE, 3000, None).unpack()[0]
+    except GLib.Error:
+        return False
+
+
 if __name__ == '__main__':
     if '--help' in sys.argv:
         print(USAGE)
@@ -575,6 +584,11 @@ if __name__ == '__main__':
     if len(sys.argv) > 2 or any(arg not in ('--toggle', '--stop', '--background', '--preferences', '--status', '--quit') for arg in sys.argv[1:]):
         print(USAGE, file=sys.stderr)
         sys.exit(2)
+    # These only make sense for a running copy; don't become a resident one to answer them.
+    if sys.argv[1:] and sys.argv[1] in ('--status', '--stop', '--quit') and not is_running():
+        if sys.argv[1] == '--status':
+            print(json.dumps({'running': False, 'version': updater.current_version(), 'active': False}))
+        sys.exit(0)
     # Identify the installed app before GTK or our integrations use a portal.
     try:
         Gio.bus_get_sync(Gio.BusType.SESSION, None).call_sync(
