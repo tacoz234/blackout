@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Runtime.InteropServices;
@@ -174,6 +175,56 @@ static class Updater
     // Local and CI test builds (e.g. 0.0.0-dev, 1.1.0-test) only check when asked.
     public static bool IsDevBuild { get { return Current.Contains("-"); } }
 
+    // The installer always writes to its own folder, so a copy kept anywhere else (the portable zip)
+    // has to be replaced directly or it would stay on the old version.
+    static bool IsInstalled
+    {
+        get
+        {
+            var dir = Path.GetDirectoryName(Application.ExecutablePath);
+            var installed = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Blackout");
+            return dir.Equals(installed, StringComparison.OrdinalIgnoreCase) || File.Exists(Path.Combine(dir, "unins000.exe"));
+        }
+    }
+
+    public static bool IsPortable { get { return !IsInstalled; } }
+    static string AssetSuffix { get { return IsPortable ? "-windows.zip" : "-windows-setup.exe"; } }
+
+    // Swaps the exe from the release zip in for this one. A running exe can't be overwritten but can be renamed.
+    public static void ReplacePortable(string zip, string exe)
+    {
+        string fresh = exe + ".new", old = exe + ".old";
+        using (var file = File.OpenRead(zip))
+        using (var archive = new ZipArchive(file, ZipArchiveMode.Read))
+        {
+            var entry = archive.GetEntry("Blackout.exe");
+            if (entry == null) throw new InvalidDataException("The release doesn't contain Blackout.exe.");
+            using (var from = entry.Open())
+            using (var to = File.Create(fresh)) from.CopyTo(to);
+        }
+        File.Delete(old);
+        File.Move(exe, old);
+        try { File.Move(fresh, exe); }
+        catch { File.Move(old, exe); throw; }
+    }
+
+    // Removes the previous exe after a portable update, once the old process has let go of it.
+    public static void CleanUp()
+    {
+        var old = Application.ExecutablePath + ".old";
+        if (!File.Exists(old)) return;
+        ThreadPool.QueueUserWorkItem(delegate
+        {
+            for (int i = 0; i < 10; i++)
+            {
+                try { File.Delete(old); return; }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                Thread.Sleep(1000);
+            }
+        });
+    }
+
     // The latest release if it's newer than this build, otherwise null. Throws on network errors.
     public static Release FindNewer()
     {
@@ -184,7 +235,7 @@ static class Updater
         if (Parse(version) <= Parse(Current)) return null;
         foreach (IDictionary<string, object> asset in (IEnumerable)release["assets"])
         {
-            if (!((string)asset["name"]).EndsWith("-windows-setup.exe", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!((string)asset["name"]).EndsWith(AssetSuffix, StringComparison.OrdinalIgnoreCase)) continue;
             object digest;
             asset.TryGetValue("digest", out digest);
             var d = digest as string;
@@ -198,12 +249,12 @@ static class Updater
         return null;
     }
 
-    // Downloads the installer to a temp folder, checks it against GitHub's hash, and returns its path.
+    // Downloads the installer (or portable zip) to a temp folder, checks it against GitHub's hash, and returns its path.
     public static string Download(Release release)
     {
         var dir = Path.Combine(Path.GetTempPath(), "Blackout-update");
         Directory.CreateDirectory(dir);
-        var path = Path.Combine(dir, "Blackout-" + release.Version + "-windows-setup.exe");
+        var path = Path.Combine(dir, "Blackout-" + release.Version + AssetSuffix);
         if (string.IsNullOrEmpty(release.Sha256))
             throw new InvalidDataException("GitHub didn't publish a hash for this release, so it can't be verified.");
         using (var c = Client()) c.DownloadFile(release.Url, path);
@@ -559,7 +610,11 @@ sealed class Controller : ApplicationContext
             "Right-click the tray icon and choose Update to install it.", ToolTipIcon.None);
     }
 
+    // Set when Main should start this exe again after quitting, following a portable update.
+    public bool RestartAfterQuit;
+
     // Downloads the new installer and runs it silently; it closes this copy and restarts Blackout when done.
+    // A portable copy replaces its own exe instead.
     void InstallUpdate()
     {
         if (updating || availableUpdate == null) return;
@@ -569,13 +624,19 @@ sealed class Controller : ApplicationContext
         {
             string setup = null;
             Exception error = null;
-            try { setup = Updater.Download(release); } catch (Exception ex) { error = ex; }
+            try
+            {
+                setup = Updater.Download(release);
+                if (Updater.IsPortable) Updater.ReplacePortable(setup, Application.ExecutablePath);
+            }
+            catch (Exception ex) { error = ex; }
             ui.Post(delegate
             {
                 updating = false;
                 try
                 {
                     if (error != null) throw error;
+                    if (Updater.IsPortable) { RestartAfterQuit = true; Quit(); return; }
                     // Keep the current "Start with Windows" choice rather than the installer's default.
                     var args = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1 /MERGETASKS=\"" +
                         (StartWithWindows.IsEnabled ? "startup" : "!startup") + "\"";
@@ -761,12 +822,15 @@ static class Program
         if (DisplayId.Migrate(Settings.ExcludedDisplays, Screen.AllScreens.Select(s => new KeyValuePair<string, string>(s.DeviceName, DisplayId.Of(s)))))
             Settings.Save();
         StartWithWindows.Refresh();
+        Updater.CleanUp();
         var controller = new Controller();
         var ui = SynchronizationContext.Current;
         ThreadPool.RegisterWaitForSingleObject(activate, (state, timedOut) => ui.Post(delegate { controller.Start(); }, null), null, -1, false);
 
         if (!args.Contains("--background")) controller.Start();
         Application.Run(controller);
-        GC.KeepAlive(mutex);
+        mutex.Close();   // lets a restarted copy become the first instance
+        if (controller.RestartAfterQuit)
+            Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--background") { UseShellExecute = false });
     }
 }
