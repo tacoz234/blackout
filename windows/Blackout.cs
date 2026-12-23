@@ -158,7 +158,8 @@ static class StartWithWindows
     }
 
     // Keeps the entry pointing at this exe if it was moved or reinstalled.
-    public static void Refresh() { if (IsEnabled) Set(true); }
+    // Test builds leave it alone, so running one never takes over the installed app's entry.
+    public static void Refresh() { if (IsEnabled && !Updater.IsDevBuild) Set(true); }
 }
 
 // Finds newer releases on GitHub and downloads their installer.
