@@ -462,6 +462,7 @@ sealed class Controller : ApplicationContext
             tray.ShowBalloonTip(5000, "Blackout is still running",
                 "Press Ctrl+Alt+B or click the tray icon to black out again. Right-click for options.", ToolTipIcon.None);
         }
+        else NotifyUpdate();
         TrimMemory();
     }
 
@@ -539,19 +540,24 @@ sealed class Controller : ApplicationContext
                 }
                 else if (manual)
                 {
+                    notifiedVersion = found.Version;
                     Stop();   // a dialog must never sit unseen behind a blackout
                     if (MessageBox.Show("Blackout " + found.Version + " is available (you have " + Updater.Current + ").\n\nInstall it now?",
                             "Blackout", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
                         InstallUpdate();
                 }
-                else if (notifiedVersion != found.Version)
-                {
-                    notifiedVersion = found.Version;
-                    tray.ShowBalloonTip(5000, "Blackout " + found.Version + " is available",
-                        "Right-click the tray icon and choose Update to install it.", ToolTipIcon.None);
-                }
+                else NotifyUpdate();
             }, null);
         });
+    }
+
+    // Announces each version once, waiting for a blackout to end so the notification doesn't light up the screen.
+    void NotifyUpdate()
+    {
+        if (active || availableUpdate == null || notifiedVersion == availableUpdate.Version) return;
+        notifiedVersion = availableUpdate.Version;
+        tray.ShowBalloonTip(5000, "Blackout " + availableUpdate.Version + " is available",
+            "Right-click the tray icon and choose Update to install it.", ToolTipIcon.None);
     }
 
     // Downloads the new installer and runs it silently; it closes this copy and restarts Blackout when done.
@@ -685,6 +691,7 @@ sealed class Controller : ApplicationContext
 
     void Quit()
     {
+        availableUpdate = null;   // nothing left to announce
         Stop();
         updateCheck.Stop();
         tray.Visible = false;
