@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import ColorSync
 import CryptoKit
 import IOKit.pwr_mgt
 
@@ -26,14 +27,30 @@ enum Settings {
         get { Set(d.stringArray(forKey: "excludedDisplays") ?? []) }
         set { d.set(Array(newValue), forKey: "excludedDisplays") }
     }
+
+    // Converts display choices saved by 1.3.0 and earlier, for the displays attached now.
+    static func migrate(_ excluded: Set<String>, displays: [(legacy: String, key: String)]) -> Set<String> {
+        var result = excluded
+        for display in displays where display.legacy != display.key && excluded.contains(display.legacy) {
+            result.remove(display.legacy)
+            result.insert(display.key)
+        }
+        return result
+    }
 }
 
 extension NSScreen {
     var displayID: CGDirectDisplayID {
         deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID ?? 0
     }
-    // Survives reboots and reconnects, unlike the display ID.
+    // Survives reboots and reconnects, unlike the display ID, and tells identical monitors apart.
     var stableKey: String {
+        guard let uuid = CGDisplayCreateUUIDFromDisplayID(displayID)?.takeRetainedValue(),
+              let text = CFUUIDCreateString(nil, uuid) else { return legacyKey }
+        return text as String
+    }
+    // Used by 1.3.0 and earlier. Identical monitors without serial numbers share one.
+    var legacyKey: String {
         let id = displayID
         return "\(CGDisplayVendorNumber(id))-\(CGDisplayModelNumber(id))-\(CGDisplaySerialNumber(id))"
     }
@@ -538,6 +555,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         Settings.register()
+        let excluded = Settings.excludedDisplays
+        let migrated = Settings.migrate(excluded, displays: NSScreen.screens.map { ($0.legacyKey, $0.stableKey) })
+        if migrated != excluded { Settings.excludedDisplays = migrated }
         LoginItem.refresh()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
