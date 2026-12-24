@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Runtime.InteropServices;
@@ -23,15 +24,29 @@ static class Settings
 {
     public static bool KeepAwake = true, ExitOnInput = false, ClockOnMove = false, Clock24Hour = false, EndOnLock = true, ShownTrayTip = false, AutoUpdate = true;
     public static int TimerMinutes = 0;
+    public static string Hotkey = HotkeyWindow.Choices[0];
     public static HashSet<string> ExcludedDisplays = new HashSet<string>();
 
-    static readonly string FilePath = Path.Combine(
+    public static readonly int[] TimerChoices = { 0, 15, 30, 60, 120, 240 };
+    public static Action<string> SaveFailed = delegate { };
+
+    internal static string FilePath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Blackout", "settings.ini");
 
     public static void Load()
     {
-        if (!File.Exists(FilePath)) return;
-        foreach (var line in File.ReadAllLines(FilePath))
+        string[] lines;
+        try
+        {
+            if (!File.Exists(FilePath)) return;
+            lines = File.ReadAllLines(FilePath);
+        }
+        catch (Exception ex)
+        {
+            if (ex is IOException || ex is UnauthorizedAccessException) return;   // start with the defaults
+            throw;
+        }
+        foreach (var line in lines)
         {
             int i = line.IndexOf('=');
             if (i < 0) continue;
@@ -45,7 +60,11 @@ static class Settings
                 case "EndOnLock": EndOnLock = v == "1"; break;
                 case "ShownTrayTip": ShownTrayTip = v == "1"; break;
                 case "AutoUpdate": AutoUpdate = v == "1"; break;
-                case "TimerMinutes": int.TryParse(v, out TimerMinutes); break;
+                case "TimerMinutes": 
+                    int minutes;
+                    TimerMinutes = int.TryParse(v, out minutes) && TimerChoices.Contains(minutes) ? minutes : 0;
+                    break;
+                case "Hotkey": Hotkey = HotkeyWindow.Choices.Contains(v) ? v : HotkeyWindow.Choices[0]; break;
                 case "ExcludedDisplays":
                     ExcludedDisplays = new HashSet<string>(v.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries));
                     break;
@@ -55,8 +74,20 @@ static class Settings
 
     public static void Save()
     {
+        try { Write(); }
+        catch (Exception ex)
+        {
+            if (!(ex is IOException || ex is UnauthorizedAccessException)) throw;
+            SaveFailed(ex.Message);
+        }
+    }
+
+    // Written to a second file first, so an interrupted save can't leave half the settings.
+    static void Write()
+    {
         Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
-        File.WriteAllLines(FilePath, new[] {
+        var temp = FilePath + ".tmp";
+        File.WriteAllLines(temp, new[] {
             "KeepAwake=" + B(KeepAwake),
             "ExitOnInput=" + B(ExitOnInput),
             "ClockOnMove=" + B(ClockOnMove),
@@ -65,11 +96,49 @@ static class Settings
             "ShownTrayTip=" + B(ShownTrayTip),
             "AutoUpdate=" + B(AutoUpdate),
             "TimerMinutes=" + TimerMinutes,
+            "Hotkey=" + Hotkey,
             "ExcludedDisplays=" + string.Join("|", ExcludedDisplays),
         });
+        if (File.Exists(FilePath)) File.Replace(temp, FilePath, null); else File.Move(temp, FilePath);
     }
 
     static string B(bool b) { return b ? "1" : "0"; }
+}
+
+// Identifies a monitor by its device path (model + connection). Screen.DeviceName ("\\.\DISPLAY1")
+// is only a number Windows may hand to a different monitor after a reboot or reconnect.
+static class DisplayId
+{
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct DISPLAY_DEVICE
+    {
+        public int cb;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
+        public int StateFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+    }
+
+    const int EDD_GET_DEVICE_INTERFACE_NAME = 1;
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern bool EnumDisplayDevices(string device, int index, ref DISPLAY_DEVICE info, int flags);
+
+    public static string Of(Screen screen)
+    {
+        var info = new DISPLAY_DEVICE { cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE)) };
+        return EnumDisplayDevices(screen.DeviceName, 0, ref info, EDD_GET_DEVICE_INTERFACE_NAME) && !string.IsNullOrEmpty(info.DeviceID)
+            ? info.DeviceID : screen.DeviceName;
+    }
+
+    // Converts choices saved by 1.3.0 and earlier, which stored the DeviceName.
+    public static bool Migrate(HashSet<string> excluded, IEnumerable<KeyValuePair<string, string>> namesToIds)
+    {
+        bool changed = false;
+        foreach (var pair in namesToIds)
+            if (pair.Key != pair.Value && excluded.Remove(pair.Key)) { excluded.Add(pair.Value); changed = true; }
+        return changed;
+    }
 }
 
 // Per-user Run key entry that launches Blackout into the tray (without blacking out) at sign-in.
@@ -93,7 +162,8 @@ static class StartWithWindows
     }
 
     // Keeps the entry pointing at this exe if it was moved or reinstalled.
-    public static void Refresh() { if (IsEnabled) Set(true); }
+    // Test builds leave it alone, so running one never takes over the installed app's entry.
+    public static void Refresh() { if (IsEnabled && !Updater.IsDevBuild) Set(true); }
 }
 
 // Finds newer releases on GitHub and downloads their installer.
@@ -101,12 +171,65 @@ static class Updater
 {
     const string LatestRelease = "https://api.github.com/repos/tacoz234/blackout/releases/latest";
 
-    public sealed class Release { public string Version, Url, Sha256; }
+    public sealed class Release { public string Version, Asset, Url, ManifestUrl, SignatureUrl; }
+
+    // Public half of the release signing key (DER). The private half is kept off GitHub; see release/sign.ps1.
+    const string PublicKey = "MIIBigKCAYEAwv3KSwgymwW/4W33SvpxeWWb4hwbfLPFryk9nS+MngJz019OKn4VRtSeLbQUBENymLjAHShSQ7RTH7ckggdd28ZIMV8BDJ+2p05m+wU/yAZ1pUwKLtXvLpknPfD1bg0EYp7UaWjpmbeB0dE7BHZ2NAn2ukdoMFzAJm0hYOY2cGa6mUr5/h4vj3SlnCZvlj9CaOg3e8fPv8NeMceCHI/oJqncDwgTKLwM5iyQ8e3p3EoSfTpIrPgQnyK17LLCb2f3HmMAxP77VjNvhLNkVqj+BMXn2skAYN36V6PiboQ6rt5Kurn1AxT+n2yDUPKbcsGV01aK3Lrti6UaQ7X/wW0ELVN7roWFolCyzYz7ljpf28R57dsou/uHT6aaB5QWWInxK5jppf/qO93w0CeFMgusZSuixXGJ6vHDfWVWCb1Zx/RQRzbsc6aEboDyUePhmGPHjxB2au694b8ZPfGIKHGiX4dhcL3bofowf/2GVDLjm3V8lSqGtdL0W6mxv+8cobWlAgMBAAE=";
 
     public static string Current { get { return Application.ProductVersion; } }
 
     // Local and CI test builds (e.g. 0.0.0-dev, 1.1.0-test) only check when asked.
     public static bool IsDevBuild { get { return Current.Contains("-"); } }
+
+    // The installer always writes to its own folder, so a copy kept anywhere else (the portable zip)
+    // has to be replaced directly or it would stay on the old version.
+    static bool IsInstalled
+    {
+        get
+        {
+            var dir = Path.GetDirectoryName(Application.ExecutablePath);
+            var installed = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Blackout");
+            return dir.Equals(installed, StringComparison.OrdinalIgnoreCase) || File.Exists(Path.Combine(dir, "unins000.exe"));
+        }
+    }
+
+    public static bool IsPortable { get { return !IsInstalled; } }
+    static string AssetSuffix { get { return IsPortable ? "-windows.zip" : "-windows-setup.exe"; } }
+
+    // Swaps the exe from the release zip in for this one. A running exe can't be overwritten but can be renamed.
+    public static void ReplacePortable(string zip, string exe)
+    {
+        string fresh = exe + ".new", old = exe + ".old";
+        using (var file = File.OpenRead(zip))
+        using (var archive = new ZipArchive(file, ZipArchiveMode.Read))
+        {
+            var entry = archive.GetEntry("Blackout.exe");
+            if (entry == null) throw new InvalidDataException("The release doesn't contain Blackout.exe.");
+            using (var from = entry.Open())
+            using (var to = File.Create(fresh)) from.CopyTo(to);
+        }
+        File.Delete(old);
+        File.Move(exe, old);
+        try { File.Move(fresh, exe); }
+        catch { File.Move(old, exe); throw; }
+    }
+
+    // Removes the previous exe after a portable update, once the old process has let go of it.
+    public static void CleanUp()
+    {
+        var old = Application.ExecutablePath + ".old";
+        if (!File.Exists(old)) return;
+        ThreadPool.QueueUserWorkItem(delegate
+        {
+            for (int i = 0; i < 10; i++)
+            {
+                try { File.Delete(old); return; }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                Thread.Sleep(1000);
+            }
+        });
+    }
 
     // The latest release if it's newer than this build, otherwise null. Throws on network errors.
     public static Release FindNewer()
@@ -116,45 +239,69 @@ static class Updater
         var release = (IDictionary<string, object>)new JavaScriptSerializer().DeserializeObject(json);
         var version = ((string)release["tag_name"]).TrimStart('v');
         if (Parse(version) <= Parse(Current)) return null;
+        var urls = new Dictionary<string, string>();
         foreach (IDictionary<string, object> asset in (IEnumerable)release["assets"])
-        {
-            if (!((string)asset["name"]).EndsWith("-windows-setup.exe", StringComparison.OrdinalIgnoreCase)) continue;
-            object digest;
-            asset.TryGetValue("digest", out digest);
-            var d = digest as string;
-            return new Release
-            {
-                Version = version,
-                Url = (string)asset["browser_download_url"],
-                Sha256 = d != null && d.StartsWith("sha256:") ? d.Substring(7) : null,
-            };
-        }
-        return null;
+            urls[(string)asset["name"]] = (string)asset["browser_download_url"];
+        var found = new Release { Version = version, Asset = "Blackout-" + version + AssetSuffix };
+        if (!urls.TryGetValue(found.Asset, out found.Url)) return null;
+        urls.TryGetValue("Blackout-" + version + "-checksums.txt", out found.ManifestUrl);
+        urls.TryGetValue("Blackout-" + version + "-checksums.txt.sig", out found.SignatureUrl);
+        return found;
     }
 
-    // Downloads the installer to a temp folder, checks it against GitHub's hash, and returns its path.
+    // Returns the hash that the signed checksum list gives for a file, or throws if the list isn't genuine.
+    // GitHub's own hashes only catch corruption: whoever can replace a release can replace those too.
+    internal static string SignedHash(byte[] manifest, string signature, string version, string asset)
+    {
+        var der = Convert.FromBase64String(PublicKey);
+        var key = new RSAParameters { Modulus = der.Skip(9).Take(384).ToArray(), Exponent = new byte[] { 1, 0, 1 } };
+        bool genuine;
+        using (var rsa = new RSACryptoServiceProvider())
+        {
+            rsa.PersistKeyInCsp = false;
+            rsa.ImportParameters(key);
+            try { genuine = rsa.VerifyData(manifest, "SHA256", Convert.FromBase64String(signature.Trim())); }
+            catch (FormatException) { genuine = false; }
+        }
+        var lines = System.Text.Encoding.ASCII.GetString(manifest).Split('\n');
+        if (!genuine || lines[0] != "Blackout " + version)
+            throw new InvalidDataException("The update's signature isn't valid, so it wasn't installed.");
+        var line = lines.FirstOrDefault(l => l.Length > 66 && l.Substring(64) == "  " + asset);
+        if (line == null) throw new InvalidDataException("The signed release doesn't include " + asset + ".");
+        return line.Substring(0, 64);
+    }
+
+    // Downloads the installer (or portable zip) to a temp folder, checks it against the signed hash, and returns its path.
     public static string Download(Release release)
+    {
+        if (release.ManifestUrl == null || release.SignatureUrl == null)
+            throw new InvalidDataException("This release isn't signed, so it wasn't installed.");
+        byte[] manifest;
+        string signature;
+        using (var c = Client()) manifest = c.DownloadData(release.ManifestUrl);
+        using (var c = Client()) signature = c.DownloadString(release.SignatureUrl);
+        return Fetch(release.Url, release.Asset, SignedHash(manifest, signature, release.Version, release.Asset));
+    }
+
+    internal static string Fetch(string url, string name, string sha256)
     {
         var dir = Path.Combine(Path.GetTempPath(), "Blackout-update");
         Directory.CreateDirectory(dir);
-        var path = Path.Combine(dir, "Blackout-" + release.Version + "-windows-setup.exe");
-        using (var c = Client()) c.DownloadFile(release.Url, path);
-        if (release.Sha256 != null)
+        var path = Path.Combine(dir, name);
+        using (var c = Client()) c.DownloadFile(url, path);
+        string actual;
+        using (var sha = SHA256.Create())
+        using (var f = File.OpenRead(path))
+            actual = BitConverter.ToString(sha.ComputeHash(f)).Replace("-", "");
+        if (!actual.Equals(sha256, StringComparison.OrdinalIgnoreCase))
         {
-            string actual;
-            using (var sha = SHA256.Create())
-            using (var f = File.OpenRead(path))
-                actual = BitConverter.ToString(sha.ComputeHash(f)).Replace("-", "");
-            if (!actual.Equals(release.Sha256, StringComparison.OrdinalIgnoreCase))
-            {
-                File.Delete(path);
-                throw new InvalidDataException("The download was corrupted. Try again later.");
-            }
+            File.Delete(path);
+            throw new InvalidDataException("The download was corrupted. Try again later.");
         }
         return path;
     }
 
-    static Version Parse(string v)
+    internal static Version Parse(string v)
     {
         Version parsed;
         return Version.TryParse(v.Split('-', '+')[0], out parsed) ? parsed : new Version(0, 0);
@@ -172,6 +319,11 @@ static class Updater
 sealed class BlackForm : Form
 {
     const int Gray = 153;
+    [DllImport("user32.dll")] static extern IntPtr CreateCursor(IntPtr instance, int xHot, int yHot, int width, int height, byte[] and, byte[] xor);
+    // Fully transparent. Set per window rather than with Cursor.Hide(), which would also hide
+    // the cursor over our tray menu and dialogs while another display is blacked out.
+    static readonly Cursor BlankCursor = new Cursor(CreateCursor(IntPtr.Zero, 0, 0, 32, 32,
+        Enumerable.Repeat((byte)0xFF, 128).ToArray(), new byte[128]));
     readonly Controller owner;
     readonly Label overlay;
     readonly Timer fadeTimer = new Timer { Interval = 16 };
@@ -186,6 +338,7 @@ sealed class BlackForm : Form
         StartPosition = FormStartPosition.Manual;
         Bounds = screen.Bounds;            // full bounds, incl. taskbar area
         BackColor = Color.Black;
+        Cursor = BlankCursor;
         TopMost = true;                    // above the taskbar and other windows
         ShowInTaskbar = false;
         KeyPreview = true;
@@ -234,8 +387,24 @@ sealed class BlackForm : Form
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
-        if (keyData == Keys.Escape || Settings.ExitOnInput) { owner.RequestStop(); return true; }
+        bool repeat = ((long)msg.LParam & 0x40000000) != 0;   // still held from before, e.g. from the hotkey
+        if (keyData == Keys.Escape || (Settings.ExitOnInput && !repeat && !IsModifier(keyData)))
+        {
+            owner.RequestStop();
+            return true;
+        }
         return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    // Modifiers don't count as "any key": they are the start of the hotkey, which would then
+    // find the blackout already ended and start it again.
+    internal static bool IsModifier(Keys keyData)
+    {
+        switch (keyData & Keys.KeyCode)
+        {
+            case Keys.ControlKey: case Keys.ShiftKey: case Keys.Menu: case Keys.LWin: case Keys.RWin: return true;
+            default: return false;
+        }
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
@@ -261,18 +430,34 @@ sealed class BlackForm : Form
 // Hidden window that receives the global hotkey.
 sealed class HotkeyWindow : NativeWindow, IDisposable
 {
-    const int WM_HOTKEY = 0x0312, MOD_ALT = 0x1, MOD_CONTROL = 0x2, MOD_NOREPEAT = 0x4000;
+    const int WM_HOTKEY = 0x0312, MOD_ALT = 0x1, MOD_CONTROL = 0x2, MOD_SHIFT = 0x4, MOD_NOREPEAT = 0x4000;
     [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr hWnd, int id, int mods, int vk);
     [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
+    // Ctrl+Alt is also AltGr, which types characters on some layouts (AltGr+B is { in Hungarian).
+    public const string Off = "Off";
+    public static readonly string[] Choices = { "Ctrl+Alt+B", "Ctrl+Alt+Shift+B", "Ctrl+Shift+F12", Off };
+
     readonly Action onPress;
-    public readonly bool Registered;
+    public bool Registered { get; private set; }
 
     public HotkeyWindow(Action onPress)
     {
         this.onPress = onPress;
         CreateHandle(new CreateParams());
-        Registered = RegisterHotKey(Handle, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, (int)Keys.B);
+    }
+
+    // Returns false if another app already owns the hotkey.
+    public bool Set(string choice)
+    {
+        if (Registered) UnregisterHotKey(Handle, 1);
+        Registered = false;
+        if (choice == Off) return true;
+        int mods = MOD_CONTROL | MOD_NOREPEAT;
+        if (choice.Contains("Alt+")) mods |= MOD_ALT;
+        if (choice.Contains("Shift+")) mods |= MOD_SHIFT;
+        Registered = RegisterHotKey(Handle, 1, mods, (int)(choice.EndsWith("F12") ? Keys.F12 : Keys.B));
+        return Registered;
     }
 
     protected override void WndProc(ref Message m)
@@ -291,8 +476,6 @@ sealed class Controller : ApplicationContext
     [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
     [DllImport("kernel32.dll")] static extern bool SetProcessWorkingSetSize(IntPtr process, IntPtr min, IntPtr max);
 
-    static readonly int[] TimerChoices = { 0, 15, 30, 60, 120, 240 };
-
     readonly List<BlackForm> forms = new List<BlackForm>();
     readonly NotifyIcon tray;
     readonly HotkeyWindow hotkey;
@@ -300,7 +483,7 @@ sealed class Controller : ApplicationContext
     readonly Timer updateCheck = new Timer { Interval = 10000 };   // first check shortly after launch, then daily
     readonly SynchronizationContext ui = SynchronizationContext.Current;
     static readonly Font BoldMenuFont = new Font(SystemFonts.MenuFont, FontStyle.Bold);
-    bool active, cursorHidden, checkingForUpdate, updating;
+    bool active, checkingForUpdate, updating;
     Updater.Release availableUpdate;
     string notifiedVersion;
     DateTime startedAt;
@@ -322,9 +505,15 @@ sealed class Controller : ApplicationContext
         {
             if (e.Reason == SessionSwitchReason.SessionLock && Settings.EndOnLock) Stop();
         };
-        if (!hotkey.Registered)
-            tray.ShowBalloonTip(5000, "Blackout", "Ctrl+Alt+B is used by another app, so the hotkey is unavailable.", ToolTipIcon.Warning);
+        Settings.SaveFailed = message => tray.ShowBalloonTip(5000, "Couldn't save your settings", message, ToolTipIcon.Warning);
+        SetHotkey();
         Application.Idle += TrimOnceIdle;
+    }
+
+    void SetHotkey()
+    {
+        if (!hotkey.Set(Settings.Hotkey))
+            tray.ShowBalloonTip(5000, "Blackout", Settings.Hotkey + " is used by another app. Right-click the tray icon to choose another hotkey.", ToolTipIcon.Warning);
     }
 
     void TrimOnceIdle(object sender, EventArgs e)
@@ -352,9 +541,9 @@ sealed class Controller : ApplicationContext
         // never pulls focus from (and minimizes) a fullscreen game on the main one.
         bool coversAll = CoveredScreens().Length == Screen.AllScreens.Length;
         BuildForms(coversAll);
-        PrimaryForm().Flash(coversAll || !hotkey.Registered ? "Press escape to exit" : "Press Ctrl+Alt+B to exit",
+        PrimaryForm().Flash(coversAll ? "Press escape to exit"
+            : hotkey.Registered ? "Press " + Settings.Hotkey + " to exit" : "Click here, then press escape to exit",
             "Segoe UI", 28, 2.5);
-        if (!cursorHidden) { Cursor.Hide(); cursorHidden = true; }   // only applies over our own windows
         ApplyKeepAwake();
         ResetAutoExit();
         startedAt = DateTime.Now;
@@ -368,15 +557,15 @@ sealed class Controller : ApplicationContext
         autoExit.Stop();
         foreach (var f in forms) f.Dispose();
         forms.Clear();
-        if (cursorHidden) { Cursor.Show(); cursorHidden = false; }
         ApplyKeepAwake();
         if (!Settings.ShownTrayTip)
         {
             Settings.ShownTrayTip = true;
             Settings.Save();
             tray.ShowBalloonTip(5000, "Blackout is still running",
-                "Press Ctrl+Alt+B or click the tray icon to black out again. Right-click for options.", ToolTipIcon.None);
+                (hotkey.Registered ? "Press " + Settings.Hotkey + " or click" : "Click") + " the tray icon to black out again. Right-click for options.", ToolTipIcon.None);
         }
+        else NotifyUpdate();
         TrimMemory();
     }
 
@@ -397,7 +586,7 @@ sealed class Controller : ApplicationContext
 
     static Screen[] CoveredScreens()
     {
-        var screens = Screen.AllScreens.Where(s => !Settings.ExcludedDisplays.Contains(s.DeviceName)).ToArray();
+        var screens = Screen.AllScreens.Where(s => !Settings.ExcludedDisplays.Contains(DisplayId.Of(s))).ToArray();
         return screens.Length > 0 ? screens : Screen.AllScreens;
     }
 
@@ -454,21 +643,31 @@ sealed class Controller : ApplicationContext
                 }
                 else if (manual)
                 {
+                    notifiedVersion = found.Version;
+                    Stop();   // a dialog must never sit unseen behind a blackout
                     if (MessageBox.Show("Blackout " + found.Version + " is available (you have " + Updater.Current + ").\n\nInstall it now?",
                             "Blackout", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
                         InstallUpdate();
                 }
-                else if (notifiedVersion != found.Version)
-                {
-                    notifiedVersion = found.Version;
-                    tray.ShowBalloonTip(5000, "Blackout " + found.Version + " is available",
-                        "Right-click the tray icon and choose Update to install it.", ToolTipIcon.None);
-                }
+                else NotifyUpdate();
             }, null);
         });
     }
 
+    // Announces each version once, waiting for a blackout to end so the notification doesn't light up the screen.
+    void NotifyUpdate()
+    {
+        if (active || availableUpdate == null || notifiedVersion == availableUpdate.Version) return;
+        notifiedVersion = availableUpdate.Version;
+        tray.ShowBalloonTip(5000, "Blackout " + availableUpdate.Version + " is available",
+            "Right-click the tray icon and choose Update to install it.", ToolTipIcon.None);
+    }
+
+    // Set when Main should start this exe again after quitting, following a portable update.
+    public bool RestartAfterQuit;
+
     // Downloads the new installer and runs it silently; it closes this copy and restarts Blackout when done.
+    // A portable copy replaces its own exe instead.
     void InstallUpdate()
     {
         if (updating || availableUpdate == null) return;
@@ -478,13 +677,19 @@ sealed class Controller : ApplicationContext
         {
             string setup = null;
             Exception error = null;
-            try { setup = Updater.Download(release); } catch (Exception ex) { error = ex; }
+            try
+            {
+                setup = Updater.Download(release);
+                if (Updater.IsPortable) Updater.ReplacePortable(setup, Application.ExecutablePath);
+            }
+            catch (Exception ex) { error = ex; }
             ui.Post(delegate
             {
                 updating = false;
                 try
                 {
                     if (error != null) throw error;
+                    if (Updater.IsPortable) { RestartAfterQuit = true; Quit(); return; }
                     // Keep the current "Start with Windows" choice rather than the installer's default.
                     var args = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1 /MERGETASKS=\"" +
                         (StartWithWindows.IsEnabled ? "startup" : "!startup") + "\"";
@@ -515,7 +720,7 @@ sealed class Controller : ApplicationContext
         items.Add(new ToolStripSeparator());
 
         var toggle = new ToolStripMenuItem(active ? "End blackout" : "Black out now", null, (s, e) => { CloseMenu(); Toggle(); });
-        toggle.ShortcutKeyDisplayString = "Ctrl+Alt+B";
+        if (hotkey.Registered) toggle.ShortcutKeyDisplayString = Settings.Hotkey;
         toggle.Font = BoldMenuFont;
         items.Add(toggle);
         items.Add(new ToolStripSeparator());
@@ -526,12 +731,13 @@ sealed class Controller : ApplicationContext
         for (int i = 0; i < screens.Length; i++)
         {
             var s = screens[i];
+            var id = DisplayId.Of(s);
             var name = string.Format("Display {0}{1} — {2}×{3}", i + 1, s.Primary ? " (main)" : "", s.Bounds.Width, s.Bounds.Height);
-            var item = new ToolStripMenuItem(name) { Checked = !Settings.ExcludedDisplays.Contains(s.DeviceName) };
+            var item = new ToolStripMenuItem(name) { Checked = !Settings.ExcludedDisplays.Contains(id) };
             item.Click += (o, e) =>
             {
-                if (!Settings.ExcludedDisplays.Remove(s.DeviceName)) Settings.ExcludedDisplays.Add(s.DeviceName);
-                item.Checked = !Settings.ExcludedDisplays.Contains(s.DeviceName);
+                if (!Settings.ExcludedDisplays.Remove(id)) Settings.ExcludedDisplays.Add(id);
+                item.Checked = !Settings.ExcludedDisplays.Contains(id);
                 Settings.Save();
                 if (active) BuildForms(forms.Contains(Form.ActiveForm));
             };
@@ -541,7 +747,7 @@ sealed class Controller : ApplicationContext
 
         var timer = new ToolStripMenuItem("Auto-exit");
         KeepOpenOnClick(timer.DropDown);
-        foreach (var m in TimerChoices)
+        foreach (var m in Settings.TimerChoices)
         {
             int minutes = m;
             var label = minutes == 0 ? "Never" : minutes < 60 ? minutes + " minutes" : (minutes / 60) + (minutes == 60 ? " hour" : " hours");
@@ -554,6 +760,22 @@ sealed class Controller : ApplicationContext
             }) { Checked = Settings.TimerMinutes == minutes });
         }
         items.Add(timer);
+
+        var hotkeys = new ToolStripMenuItem("Hotkey");
+        KeepOpenOnClick(hotkeys.DropDown);
+        foreach (var c in HotkeyWindow.Choices)
+        {
+            var choice = c;
+            hotkeys.DropDownItems.Add(new ToolStripMenuItem(choice, null, (o, e) =>
+            {
+                foreach (ToolStripMenuItem other in hotkeys.DropDownItems) other.Checked = other == o;
+                Settings.Hotkey = choice;
+                Settings.Save();
+                SetHotkey();
+                toggle.ShortcutKeyDisplayString = hotkey.Registered ? choice : "";
+            }) { Checked = Settings.Hotkey == choice });
+        }
+        items.Add(hotkeys);
         items.Add(new ToolStripSeparator());
 
         items.Add(Option("Keep display awake", Settings.KeepAwake, v => { Settings.KeepAwake = v; ApplyKeepAwake(); }));
@@ -598,6 +820,7 @@ sealed class Controller : ApplicationContext
 
     void Quit()
     {
+        availableUpdate = null;   // nothing left to announce
         Stop();
         updateCheck.Stop();
         tray.Visible = false;
@@ -665,13 +888,18 @@ static class Program
         Application.EnableVisualStyles();
         SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
         Settings.Load();
+        if (DisplayId.Migrate(Settings.ExcludedDisplays, Screen.AllScreens.Select(s => new KeyValuePair<string, string>(s.DeviceName, DisplayId.Of(s)))))
+            Settings.Save();
         StartWithWindows.Refresh();
+        Updater.CleanUp();
         var controller = new Controller();
         var ui = SynchronizationContext.Current;
         ThreadPool.RegisterWaitForSingleObject(activate, (state, timedOut) => ui.Post(delegate { controller.Start(); }, null), null, -1, false);
 
         if (!args.Contains("--background")) controller.Start();
         Application.Run(controller);
-        GC.KeepAlive(mutex);
+        mutex.Close();   // lets a restarted copy become the first instance
+        if (controller.RestartAfterQuit)
+            Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--background") { UseShellExecute = false });
     }
 }

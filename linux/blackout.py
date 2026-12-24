@@ -72,6 +72,8 @@ class Cover(Gtk.ApplicationWindow):
                          GtkLayerShell.Edge.LEFT, GtkLayerShell.Edge.RIGHT):
                 GtkLayerShell.set_anchor(self, edge, True)
             GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.NONE)
+            self.keyboard_requested = False
+            self.connect('focus-in-event', self.release_exclusive_keyboard)
         else:
             self.fullscreen_on_monitor(self.get_screen(), index)
 
@@ -105,7 +107,8 @@ class Cover(Gtk.ApplicationWindow):
     def key_pressed(self, _window, event):
         if (event.keyval == Gdk.KEY_Escape
                 or (event.keyval == Gdk.KEY_F4 and getattr(event, 'state', 0) & Gdk.ModifierType.MOD1_MASK)
-                or self.owner.settings['input']):
+                # Modifiers begin the global shortcut; ending here would let the shortcut start it again.
+                or (self.owner.settings['input'] and not getattr(event, 'is_modifier', False))):
             self.owner.stop()
             return True
         return False
@@ -115,10 +118,20 @@ class Cover(Gtk.ApplicationWindow):
             self.owner.stop()
         else:
             if self.layer_shell:
-                GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.EXCLUSIVE)
+                # Only the first click has to ask; after that the compositor focuses on click.
+                if not self.keyboard_requested:
+                    self.keyboard_requested = True
+                    GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.EXCLUSIVE)
             else:
                 self.present()
         return True
+
+    def release_exclusive_keyboard(self, *_):
+        # Keep the focus just given, but let a click on another monitor take the keyboard back.
+        # Compositors with an older layer-shell only know exclusive focus.
+        if self.keyboard_requested and GtkLayerShell.get_protocol_version() >= 4:
+            GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.ON_DEMAND)
+        return False
 
     def motion(self, _window, event):
         position = (event.x_root, event.y_root)
@@ -148,6 +161,7 @@ class Cover(Gtk.ApplicationWindow):
 class Blackout(Gtk.Application):
     def __init__(self, integrations=True, application_id=desktop.APP_ID):
         super().__init__(application_id=application_id, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.active = False  # Can be true with no covers while the only monitor is disconnected.
         self.covers = []
         self.controls = None
         self.desktop = None
@@ -157,6 +171,7 @@ class Blackout(Gtk.Application):
         self.update_timer = None
         self.update_busy = False
         self.update = None
+        self.notified_version = None
         self.update_status = ''
         self.restart = False
         self.started_at = 0
@@ -218,7 +233,7 @@ class Blackout(Gtk.Application):
         return 0
 
     def status(self):
-        return {'version': updater.current_version(), 'active': bool(self.covers), 'windows': len(self.covers),
+        return {'running': True, 'version': updater.current_version(), 'active': self.active, 'windows': len(self.covers),
                 'monitors': self.display.get_n_monitors(), 'layer_shell': bool(GtkLayerShell and GtkLayerShell.is_supported()), 'background': not self.controls or not self.controls.get_visible(),
                 'autostart': desktop.AUTOSTART.exists(), 'shortcut': self.desktop.shortcut.state if self.desktop else None,
                 'tray': self.desktop.tray.state if self.desktop and self.desktop.tray else None,
@@ -242,47 +257,61 @@ class Blackout(Gtk.Application):
         return connector or f'{index}:{monitor.get_manufacturer() or ""}:{monitor.get_model() or "Display"}'
 
     def monitors_changed(self, *_):
-        active = bool(self.covers)
-        self.stop()
         self.build_menu()
         if self.desktop and self.desktop.tray:
             self.desktop.tray.set_menu(self.menu)
         if self.controls:
             self.controls.destroy()
             self.controls = None
-        if active:
-            self.start()
+        if self.active:
+            self.build_covers()
 
     def toggle(self):
-        self.stop() if self.covers else self.start()
+        self.stop() if self.active else self.start()
 
     def start(self):
-        if self.covers:
+        if self.active or not self.monitors():
             return
+        self.active = True
+        if self.controls:
+            self.controls.hide()
+        self.started_at = time.monotonic()
+        partial = self.build_covers()
+        self.covers[0].flash(self.exit_hint(partial))
+        self.apply_awake()
+        self.reset_timer()
+        self.refresh_menu()
+
+    def exit_hint(self, partial):
+        if not partial:
+            return 'Press Escape to exit'
+        label = self.desktop.shortcut.label if self.desktop and self.desktop.shortcut else ''
+        return f'Press {label} to exit' if label else 'Click here, then press Escape to exit'
+
+    def build_covers(self):
+        """Cover the chosen monitors, replacing any existing covers. Returns whether some stay visible."""
+        self.dispose_covers()
         monitors = self.monitors()
         chosen = [(i, m) for i, m in enumerate(monitors) if self.monitor_key(m, i) not in self.settings['excluded']]
         if not chosen:
             chosen = list(enumerate(monitors))
-        if not chosen:
-            return
-        if self.controls:
-            self.controls.hide()
-        self.started_at = time.monotonic()
         partial = len(chosen) < len(monitors)
         for index, _monitor in chosen:
             window = Cover(self, index, partial)
             self.covers.append(window)
             window.show_all()
-        self.covers[0].flash('Press Ctrl+Alt+B to exit' if partial else 'Press Escape to exit')
-        self.apply_awake()
-        self.reset_timer()
-        self.refresh_menu()
+        return partial
+
+    def dispose_covers(self):
+        for window in self.covers:
+            window.dispose()
+        self.covers.clear()
 
     def reset_timer(self):
         if self.auto_exit:
             GLib.source_remove(self.auto_exit)
             self.auto_exit = None
-        if self.covers and self.settings['minutes']:
+        if self.active and self.settings['minutes']:
             self.auto_exit = GLib.timeout_add_seconds(self.settings['minutes'] * 60, self.auto_stop)
 
     def auto_stop(self):
@@ -292,15 +321,15 @@ class Blackout(Gtk.Application):
 
     def apply_awake(self):
         if self.desktop:
-            self.desktop.keep_awake(bool(self.covers) and self.settings['awake'])
+            self.desktop.keep_awake(self.active and self.settings['awake'])
 
     def stop(self):
-        for window in self.covers:
-            window.dispose()
-        self.covers.clear()
+        self.active = False
+        self.dispose_covers()
         self.reset_timer()
         self.apply_awake()
         self.refresh_menu()
+        self.notify_update()
 
     def integrations_changed(self):
         if self.controls and hasattr(self, 'integration_label'):
@@ -318,11 +347,18 @@ class Blackout(Gtk.Application):
         else:
             print(f'{title}: {message}', file=sys.stderr)
 
+    def notify_update(self):
+        """Announce each version once, waiting for a blackout to end so it doesn't light up the screen."""
+        if self.update and not self.active and self.notified_version != self.update['version']:
+            self.notified_version = self.update['version']
+            self.notify('Blackout updates', 'Update available: ' + self.update['version'])
+
     def quit_app(self):
         self.quit()
         return GLib.SOURCE_REMOVE
 
     def do_shutdown(self):
+        self.update = None  # Nothing left to announce.
         self.stop()
         if self.update_timer:
             GLib.source_remove(self.update_timer)
@@ -352,9 +388,8 @@ class Blackout(Gtk.Application):
         if not check.get_active():
             self.settings['excluded'].append(key)
         self.save()
-        if self.covers:
-            self.stop()
-            self.start()
+        if self.active:
+            self.build_covers()
         self.refresh_menu()
 
     def set_minutes(self, _item, minutes):
@@ -422,7 +457,7 @@ class Blackout(Gtk.Application):
         self.refresh_menu()
 
     def refresh_menu(self):
-        self.toggle_item.set_label('End blackout' if self.covers else 'Black out now')
+        self.toggle_item.set_label('End blackout' if self.active else 'Black out now')
         self.update_item.set_visible(self.update is not None)
         self.update_item.set_label('Downloading update…' if self.update_busy else
                                    ('Update to Blackout ' + self.update['version'] if self.update else 'Update Blackout'))
@@ -519,11 +554,15 @@ class Blackout(Gtk.Application):
                 release, error = None, str(caught)
             def finish():
                 self.update_busy = False
-                self.update = release
+                if not error:  # A failed check doesn't undo an update found earlier.
+                    self.update = release
                 self.update_status = error or ('Update available: ' + release['version'] if release else 'Up to date')
                 self.refresh_menu()
-                if manual or release:
+                if manual:
+                    self.notified_version = release['version'] if release else self.notified_version
                     self.notify('Blackout updates', self.update_status)
+                else:
+                    self.notify_update()
                 return GLib.SOURCE_REMOVE
             GLib.idle_add(finish)
         threading.Thread(target=worker, daemon=True).start()
@@ -555,6 +594,15 @@ class Blackout(Gtk.Application):
         threading.Thread(target=worker, daemon=True).start()
 
 
+def is_running():
+    try:
+        return Gio.bus_get_sync(Gio.BusType.SESSION, None).call_sync(
+            'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'NameHasOwner',
+            GLib.Variant('(s)', (desktop.APP_ID,)), None, Gio.DBusCallFlags.NONE, 3000, None).unpack()[0]
+    except GLib.Error:
+        return False
+
+
 if __name__ == '__main__':
     if '--help' in sys.argv:
         print(USAGE)
@@ -562,6 +610,11 @@ if __name__ == '__main__':
     if len(sys.argv) > 2 or any(arg not in ('--toggle', '--stop', '--background', '--preferences', '--status', '--quit') for arg in sys.argv[1:]):
         print(USAGE, file=sys.stderr)
         sys.exit(2)
+    # These only make sense for a running copy; don't become a resident one to answer them.
+    if sys.argv[1:] and sys.argv[1] in ('--status', '--stop', '--quit') and not is_running():
+        if sys.argv[1] == '--status':
+            print(json.dumps({'running': False, 'version': updater.current_version(), 'active': False}))
+        sys.exit(0)
     # Identify the installed app before GTK or our integrations use a portal.
     try:
         Gio.bus_get_sync(Gio.BusType.SESSION, None).call_sync(

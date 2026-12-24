@@ -50,7 +50,8 @@ Install for your user and enable background startup at login:
 The installer adds an applications-menu entry. Launch normally to black out immediately;
 `--background` starts silently in the tray. `--preferences` opens the controls,
 `--toggle` toggles blackout, `--stop` ends it, `--status` reports integration status,
-and `--quit` exits. All commands reach the same running instance. The tray's **Start at
+and `--quit` exits. All commands reach the same running instance; `--stop`, `--status`,
+and `--quit` never start one. The tray's **Start at
 login** checkbox controls an XDG autostart entry. The app waits for events rather than
 polling for mouse movement, keyboard input, or lock state.
 
@@ -64,7 +65,8 @@ controls with `blackout --preferences`.
 
 On KDE and compatible Wayland compositors, layer-shell places the black surface over
 the entire chosen monitor without taking focus from a game on another monitor.
-Clicking that surface explicitly gives it keyboard input. Compositors without
+Clicking that surface explicitly gives it keyboard input; on compositors with
+layer-shell version 4 or later, clicking another monitor takes it back. Compositors without
 layer-shell use Xwayland when available. Keep-awake, lock reporting, tray behavior,
 and shortcut permissions still depend on desktop services; identical behavior on
 every Linux desktop cannot be guaranteed. Native KDE Wayland coverage, sleep-inhibitor
@@ -74,7 +76,7 @@ been tested on a two-monitor setup, including a rotated display with fractional 
 Release archives named `Blackout-<version>-linux.tar.gz` contain the same source files;
 extract one and run `./linux/build.sh --install`. Package with
 `VERSION=1.2.0 ./linux/build.sh --package`. Linux updates require a per-user installation,
-verify GitHub's SHA-256 digest, replace the app with rollback on failure, and restart
+verify the release signature, replace the app with rollback on failure, and restart
 in the background. Development builds only check for updates when asked.
 
 To uninstall, disable **Start at login**, run `blackout --quit`, and remove
@@ -98,7 +100,8 @@ All saved between launches:
 - **Displays** — choose which monitors to black out (e.g. only the second one while you work on the main one).
 - **Auto-exit** — end the blackout after 15 min – 4 hours.
 - **Keep display awake** *(on by default)* — prevents display/system sleep while blacked out.
-- **Exit on mouse move or any key** — screensaver-style.
+- **Exit on mouse move or any key** — screensaver-style. Modifier keys alone (Ctrl, Alt, Shift) don't count, so the hotkey still works.
+- **Hotkey** *(Windows and macOS)* — pick another shortcut or turn it off. On Linux, change it in your desktop's keyboard settings.
 - **Show clock on mouse move** — briefly shows the time on the screen under the cursor, then fades back to black.
 - **Use 24-hour clock** — choose `13:05` when enabled, or `1:05 PM` when disabled (the default), on all platforms.
 - **End blackout when the computer locks** *(on by default)*.
@@ -109,8 +112,8 @@ All saved between launches:
 
 Blackout checks GitHub for a new release shortly after it starts and once a day after that.
 When one is out, **Update to Blackout x.y.z** appears at the top of the tray/menu-bar menu (Windows also shows a notification).
-Click it and Blackout downloads the new version, checks it against the SHA-256 hash GitHub publishes for the release,
-installs it in place, and restarts. You can also choose **Check for updates** from the menu at any time.
+Click it and Blackout downloads the new version, checks that it was signed with the maintainer's release key (kept off GitHub),
+installs it in place, and restarts. An unsigned or altered update is refused. Update notifications wait until a blackout ends. You can also choose **Check for updates** from the menu at any time.
 The only network request is to the GitHub API for this repository's latest release; turn off
 **Check for updates automatically** to stop it. On macOS the app must be in a folder you can write to (like Applications).
 
@@ -120,7 +123,7 @@ Get the latest version from [Releases](../../releases). No command line needed.
 
 **Windows:** download `Blackout-<version>-windows-setup.exe` and run it. It installs just for you (no admin prompt), adds Blackout to the Start Menu, and can start it when you sign in. Blackout then sits in the system tray; press **Ctrl+Alt+B** or click the tray icon to black out. Uninstall it from *Settings → Apps* like any other app.
 Because the installer isn't code-signed, SmartScreen may say "Windows protected your PC". Click *More info → Run anyway*.
-Prefer no installer? `Blackout-<version>-windows.zip` has the bare `Blackout.exe`.
+Prefer no installer? `Blackout-<version>-windows.zip` has the bare `Blackout.exe`, which updates itself in place wherever you keep it.
 
 **macOS:** download `Blackout-<version>-macos.dmg`, open it, and drag Blackout into Applications. Then open it from Launchpad or Spotlight. It lives in the menu bar; press **⌃⌥⌘B** to black out.
 Unless the release is notarized, macOS blocks the first launch. On macOS 15 and later, go to *System Settings → Privacy & Security* and click *Open Anyway*. On older versions, right-click the app and choose *Open*.
@@ -146,12 +149,30 @@ powershell -ExecutionPolicy Bypass -File windows\build.ps1 -Version 1.2.0 -Packa
 powershell -ExecutionPolicy Bypass -File windows\build.ps1 -Version 1.2.0 -Installer   # writes dist\Blackout-1.2.0-windows-setup.exe (needs Inno Setup 6)
 ```
 
+## Tests
+
+```sh
+macos/build.sh --test
+powershell -ExecutionPolicy Bypass -File windows\build.ps1 -Test
+```
+
+These check settings, version comparison, and update verification without covering the screen. Linux tests are described [above](#linux).
+
 ## Releases
 
-GitHub Actions builds all three platforms on every push and PR. To publish a release, push a version tag:
+GitHub Actions builds all three platforms on every push and PR. To publish a release, push a version tag, wait for CI to draft it, then sign and publish it:
 
 ```sh
 git tag v1.0.0 && git push origin v1.0.0
+powershell -ExecutionPolicy Bypass -File release\sign.ps1 -Version 1.0.0
 ```
+
+The script confirms that CI built every file from the tagged commit, asks before publishing, and adds a signed
+checksum list. Installed copies refuse updates without it. The signing key lives in the maintainer's Windows certificate
+store, never on GitHub. Back it up with `release\sign.ps1 -Backup D:\key.pfx`: if it is lost, installed copies can't update.
+Anyone can check that a download came from this source with `gh attestation verify <file> --repo tacoz234/blackout`.
+
+Forks should run `release\sign.ps1 -NewKey` after deleting `release/public-key.txt`, put the new public key and their
+repository name in the three apps and the script, and sign new files for `release/fixture`.
 
 For signed + notarized macOS builds, add the secrets listed at the top of `.github/workflows/build.yml`.

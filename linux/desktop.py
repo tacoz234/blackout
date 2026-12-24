@@ -103,6 +103,7 @@ class Shortcuts:
     def __init__(self, portal, toggle, changed):
         self.portal, self.toggle, self.changed = portal, toggle, changed
         self.session = None
+        self.label = ''  # The keys, only once they are known to work.
         self.state = 'Registering Ctrl+Alt+B…'
         self.subscription = portal.bus.signal_subscribe(PORTAL, 'org.freedesktop.portal.GlobalShortcuts',
             'Activated', PORTAL_PATH, None, Gio.DBusSignalFlags.NONE, self.activated)
@@ -123,7 +124,8 @@ class Shortcuts:
     def bound(self, code, results):
         shortcuts = results.get('shortcuts', [])
         matching = [options for key, options in shortcuts if key == 'toggle']
-        self.set_state((matching[0].get('trigger_description') or 'Unassigned — configure in desktop keyboard settings') if not code and matching
+        self.label = matching[0].get('trigger_description', '').removeprefix('Press ') if not code and matching else ''
+        self.set_state((self.label or 'Unassigned — configure in desktop keyboard settings') if not code and matching
                        else 'Global shortcut not granted — bind blackout --toggle in desktop settings')
 
     def set_state(self, text):
@@ -167,8 +169,9 @@ class KDEShortcut:
                             (0x08000000, Gdk.ModifierType.MOD1_MASK), (0x10000000, Gdk.ModifierType.SUPER_MASK)]:
                 if key & qt:
                     modifiers |= gdk
-            self.state = Gtk.accelerator_get_label(key & 0x01ffffff, modifiers)
+            self.state = self.label = Gtk.accelerator_get_label(key & 0x01ffffff, modifiers)
         else:
+            self.label = ''
             self.state = 'Unassigned — set Toggle Blackout in KDE keyboard settings'
         self.changed()
 
@@ -200,6 +203,7 @@ class X11Shortcut:
             ('XKeysymToKeycode', C.c_uint, [C.c_void_p, C.c_ulong]),
             ('XGrabKey', C.c_int, [C.c_void_p, C.c_int, C.c_uint, C.c_ulong, C.c_int, C.c_int, C.c_int]),
             ('XUngrabKey', C.c_int, [C.c_void_p, C.c_int, C.c_uint, C.c_ulong]),
+            ('XkbSetDetectableAutoRepeat', C.c_int, [C.c_void_p, C.c_int, C.c_void_p]),
             ('XSync', C.c_int, [C.c_void_p, C.c_int]),
             ('XConnectionNumber', C.c_int, [C.c_void_p]),
             ('XPending', C.c_int, [C.c_void_p]),
@@ -214,6 +218,9 @@ class X11Shortcut:
             raise RuntimeError('Cannot connect to X11')
         self.root = self.x.XDefaultRootWindow(self.display)
         self.key = self.x.XKeysymToKeycode(self.display, ord('b'))
+        # A held key then repeats only its press, so a real release can be told apart.
+        self.x.XkbSetDetectableAutoRepeat(self.display, True, None)
+        self.held = False
         self.failed = False
         def error_handler(_display, _event):
             self.failed = True
@@ -232,14 +239,18 @@ class X11Shortcut:
             self.x.XCloseDisplay(self.display)
             self.display = None
             raise RuntimeError('Ctrl+Alt+B is already in use')
-        self.state = 'Ctrl+Alt+B'
+        self.state = self.label = 'Ctrl+Alt+B'
         self.watch = GLib.io_add_watch(self.x.XConnectionNumber(self.display), GLib.IO_IN, self.ready)
 
     def ready(self, _fd, condition):
         event = (C.c_long * 24)()  # XEvent is 24 native longs on Xlib platforms.
         while self.x.XPending(self.display):
             self.x.XNextEvent(self.display, C.byref(event))
-            if C.cast(event, C.POINTER(C.c_int))[0] == 2:  # KeyPress
+            kind = C.cast(event, C.POINTER(C.c_int))[0]
+            if kind == 3:  # KeyRelease
+                self.held = False
+            elif kind == 2 and not self.held:  # KeyPress
+                self.held = True
                 self.toggle()
         return GLib.SOURCE_CONTINUE
 

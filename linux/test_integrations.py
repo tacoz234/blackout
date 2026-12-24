@@ -171,6 +171,7 @@ class Contracts(unittest.TestCase):
         self.integration.shortcut = desktop.Shortcuts(self.integration.portal, self.app.toggle, lambda: None)
         drain(0.1)
         self.assertIn('unavailable', self.integration.shortcut.state)
+        self.assertEqual(self.integration.shortcut.label, '')
 
     def test_shutdown_closes_inhibition_and_sessions(self):
         self.integration.keep_awake(True)

@@ -101,6 +101,28 @@ class Behavior(unittest.TestCase):
                 self.assertTrue(window.end_event())
             self.assertFalse(self.app.covers, action)
 
+    def test_layer_shell_click_does_not_hold_the_keyboard(self):
+        modes = []
+        shell = types.SimpleNamespace(KeyboardMode=types.SimpleNamespace(EXCLUSIVE='exclusive', ON_DEMAND='on-demand'),
+                                      get_protocol_version=lambda: 4, set_keyboard_mode=lambda _window, mode: modes.append(mode))
+        self.app.start()
+        window = self.app.covers[0]
+        window.layer_shell, window.keyboard_requested = True, False
+        with patch.object(blackout, 'GtkLayerShell', shell):
+            window.release_exclusive_keyboard()
+            self.assertEqual(modes, [])
+            window.clicked(window, None)
+            window.release_exclusive_keyboard()
+            window.clicked(window, None)
+        self.assertEqual(modes, ['exclusive', 'on-demand'])
+
+    def test_modifier_alone_does_not_count_as_any_key(self):
+        self.app.settings['input'] = True
+        self.app.start()
+        window = self.app.covers[0]
+        window.key_pressed(window, types.SimpleNamespace(keyval=Gdk.KEY_Control_L, is_modifier=True))
+        self.assertTrue(self.app.covers)
+
     def test_input_motion_threshold_and_startup_grace(self):
         self.app.settings['input'] = True
         self.app.start()
@@ -200,6 +222,47 @@ class Behavior(unittest.TestCase):
         self.assertTrue(all(window not in old for window in self.app.covers))
         self.assertTrue(all(not window.timers for window in old))
 
+    def test_monitor_change_keeps_auto_exit_timer(self):
+        self.app.settings['minutes'] = 15
+        self.app.start()
+        timer = self.app.auto_exit
+        self.app.monitors_changed()
+        self.assertEqual(self.app.auto_exit, timer)
+
+    def test_blackout_resumes_when_the_only_monitor_returns(self):
+        self.app.start()
+        with patch.object(self.app, 'monitors', return_value=[]):
+            self.app.monitors_changed()
+        self.assertFalse(self.app.covers)
+        self.app.monitors_changed()
+        self.assertTrue(self.app.covers)
+
+    def test_exit_hint_names_only_a_working_shortcut(self):
+        self.assertEqual(self.app.exit_hint(False), 'Press Escape to exit')
+        for label, expected in [('Meta+F9', 'Press Meta+F9 to exit'), ('', 'Click here, then press Escape to exit')]:
+            with patch.object(self.app, 'desktop', types.SimpleNamespace(shortcut=types.SimpleNamespace(label=label))):
+                self.assertEqual(self.app.exit_hint(True), expected)
+
+    def test_updates_are_announced_once_and_not_during_blackout(self):
+        found = {'version': '9.0.0'}
+        def check(result):
+            with patch.object(updater, 'find_newer', side_effect=[result]):
+                self.app.check_updates()
+                deadline = time.monotonic() + 3
+                while self.app.update_busy and time.monotonic() < deadline:
+                    drain(0.01)
+        self.addCleanup(setattr, self.app, 'update', None)
+        with patch.object(self.app, 'notify') as notify:
+            self.app.start()
+            check(found)
+            notify.assert_not_called()
+            self.app.stop()
+            self.assertEqual(notify.call_count, 1)
+            check(found)
+            check(OSError('offline'))
+            self.assertEqual(notify.call_count, 1)
+            self.assertEqual(self.app.update, found)
+
     def test_settings_and_login_paths_with_spaces(self):
         self.app.settings['clock'] = True
         self.app.save()
@@ -236,6 +299,17 @@ class Behavior(unittest.TestCase):
             subprocess.run(['xdotool', 'key', 'ctrl+alt+b'], check=True)
             drain(0.1)
             self.assertFalse(self.app.covers)
+            # Holding the keys long enough to auto-repeat still counts as one press.
+            toggles = []
+            shortcut.toggle = lambda: toggles.append(1)
+            subprocess.run(['xdotool', 'keydown', 'ctrl', 'keydown', 'alt', 'keydown', 'b'], check=True)
+            drain(1.2)
+            subprocess.run(['xdotool', 'keyup', 'b', 'keyup', 'alt', 'keyup', 'ctrl'], check=True)
+            drain(0.1)
+            self.assertEqual(len(toggles), 1)
+            subprocess.run(['xdotool', 'key', 'ctrl+alt+b'], check=True)
+            drain(0.1)
+            self.assertEqual(len(toggles), 2)
         finally:
             shortcut.close()
 
@@ -254,15 +328,32 @@ class Updates(unittest.TestCase):
                 archive.addfile(member, io.BytesIO(contents))
         return buffer.getvalue()
 
-    def test_find_newer_and_require_digest(self):
-        release = {'tag_name': 'v9.0.0', 'assets': [{'name': 'Blackout-9.0.0-linux.tar.gz',
-            'browser_download_url': 'https://example.com/app', 'digest': 'sha256:' + 'a' * 64}]}
-        with patch.object(updater, 'fetch', return_value=json.dumps(release).encode()):
-            self.assertEqual(updater.find_newer()['version'], '9.0.0')
-        release['assets'][0]['digest'] = None
-        with patch.object(updater, 'fetch', return_value=json.dumps(release).encode()):
-            with self.assertRaisesRegex(ValueError, 'SHA-256'):
-                updater.find_newer()
+    def release(self):
+        return {'version': '9.0.0', 'asset': 'Blackout-9.0.0-linux.tar.gz', 'url': 'https://example.com/app',
+                'manifest_url': 'https://example.com/sums', 'signature_url': 'https://example.com/sig'}
+
+    def test_find_newer_and_require_signature(self):
+        names = ['Blackout-9.0.0-linux.tar.gz', 'Blackout-9.0.0-checksums.txt', 'Blackout-9.0.0-checksums.txt.sig']
+        response = {'tag_name': 'v9.0.0', 'assets': [{'name': name, 'browser_download_url': 'https://example.com/' + name} for name in names]}
+        with patch.object(updater, 'fetch', return_value=json.dumps(response).encode()):
+            found = updater.find_newer()
+        self.assertEqual((found['version'], found['signature_url']), ('9.0.0', 'https://example.com/' + names[2]))
+        del response['assets'][1:]
+        with patch.object(updater, 'fetch', return_value=json.dumps(response).encode()):
+            unsigned = updater.find_newer()
+        with self.assertRaisesRegex(ValueError, "isn't signed"):
+            updater.install(unsigned, '/nonexistent')
+
+    def test_signed_checksums(self):
+        fixture = Path(__file__).resolve().parent.parent / 'release/fixture'
+        manifest, signature = (fixture / 'checksums.txt').read_bytes(), (fixture / 'checksums.txt.sig').read_bytes()
+        version, asset = '0.0.0-fixture', 'Blackout-0.0.0-fixture-linux.tar.gz'
+        self.assertEqual(updater.signed_hash(manifest, signature, version, asset), 'ab' * 32)
+        for bad in [(manifest.replace(b'ab', b'aa', 1), signature, version, asset), (manifest, b'junk!', version, asset),
+                    (manifest, b'A' * 512, version, asset), (manifest, signature, '9.0.0', asset),
+                    (manifest, signature, version, 'other.tar.gz')]:
+            with self.subTest(bad=bad[1:]), self.assertRaises(ValueError):
+                updater.signed_hash(*bad)
 
     def test_verified_update_and_reject_corruption_unsafe_members(self):
         import hashlib
@@ -272,9 +363,9 @@ class Updates(unittest.TestCase):
                 destination.mkdir()
                 (destination / 'VERSION').write_text('1.0.0')
                 data = self.archive(version='8.0.0' if mode == 'wrong-version' else '9.0.0', malicious=mode == 'symlink')
-                release = {'version': '9.0.0', 'url': 'https://example.com/app',
-                           'sha256': '0' * 64 if mode == 'corrupt' else hashlib.sha256(data).hexdigest()}
-                with patch.object(updater, 'fetch', return_value=data):
+                release = self.release()
+                expected = '0' * 64 if mode == 'corrupt' else hashlib.sha256(data).hexdigest()
+                with patch.object(updater, 'fetch', return_value=data), patch.object(updater, 'signed_hash', return_value=expected):
                     if mode == 'valid':
                         updater.install(release, destination)
                         self.assertEqual((destination / 'VERSION').read_text().strip(), '9.0.0')
@@ -290,13 +381,14 @@ class Updates(unittest.TestCase):
             destination.mkdir()
             (destination / 'VERSION').write_text('1.0.0')
             data = self.archive()
-            release = {'version': '9.0.0', 'url': 'https://example.com/app', 'sha256': hashlib.sha256(data).hexdigest()}
+            release = self.release()
+            expected = hashlib.sha256(data).hexdigest()
             original = Path.rename
             def rename(path, target):
                 if path.name == 'new':
                     raise OSError('Simulated disk failure')
                 return original(path, target)
-            with patch.object(updater, 'fetch', return_value=data), patch.object(Path, 'rename', rename):
+            with patch.object(updater, 'fetch', return_value=data), patch.object(updater, 'signed_hash', return_value=expected), patch.object(Path, 'rename', rename):
                 with self.assertRaises(OSError):
                     updater.install(release, destination)
             self.assertEqual((destination / 'VERSION').read_text(), '1.0.0')
