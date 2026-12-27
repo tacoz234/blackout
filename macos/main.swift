@@ -25,6 +25,8 @@ enum Settings {
     static var autoUpdate: Bool { get { d.bool(forKey: "autoUpdate") } set { d.set(newValue, forKey: "autoUpdate") } }
     static var timerMinutes: Int { get { d.integer(forKey: "timerMinutes") } set { d.set(newValue, forKey: "timerMinutes") } }
     static var hotkey: String { get { d.string(forKey: "hotkey") ?? "" } set { d.set(newValue, forKey: "hotkey") } }
+    // The version that last ran, to recognize the first launch after an update.
+    static var lastVersion: String? { get { d.string(forKey: "lastVersion") } set { d.set(newValue, forKey: "lastVersion") } }
     static var excludedDisplays: Set<String> {
         get { Set(d.stringArray(forKey: "excludedDisplays") ?? []) }
         set { d.set(Array(newValue), forKey: "excludedDisplays") }
@@ -38,6 +40,43 @@ enum Settings {
             result.insert(display.key)
         }
         return result
+    }
+}
+
+// Opening Blackout blacks out, but only when a person opens it. macOS also opens it by itself at login
+// (as a login item, or reopening the last session's apps) and after an update, not always passing on
+// --background. Those launches must only get it ready in the menu bar.
+enum Launch {
+    static let loginPeriod: TimeInterval = 120
+    static let settlePeriod: TimeInterval = 5
+
+    static func isQuiet(background: Bool, version: String, lastVersion: String?, sinceLogin: TimeInterval?) -> Bool {
+        background || version != lastVersion || isLogin(sinceLogin)
+    }
+
+    // A request to open the running copy can be a second automatic launch, arriving just after the first.
+    static func ignoresReopen(quiet: Bool, sinceLaunch: TimeInterval, sinceLogin: TimeInterval?) -> Bool {
+        (quiet && sinceLaunch < settlePeriod) || isLogin(sinceLogin)
+    }
+
+    private static func isLogin(_ sinceLogin: TimeInterval?) -> Bool {
+        guard let sinceLogin = sinceLogin else { return false }
+        return sinceLogin >= 0 && sinceLogin < loginPeriod
+    }
+
+    // Seconds since this user logged in at the screen, or nil if unknown.
+    static var sinceLogin: TimeInterval? {
+        func text<T>(_ field: T) -> String {
+            withUnsafeBytes(of: field) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        }
+        var latest: TimeInterval?
+        setutxent()
+        defer { endutxent() }
+        while let entry = getutxent()?.pointee {
+            guard entry.ut_type == USER_PROCESS, text(entry.ut_line) == "console", text(entry.ut_user) == NSUserName() else { continue }
+            latest = max(latest ?? 0, TimeInterval(entry.ut_tv.tv_sec))
+        }
+        return latest.map { Date().timeIntervalSince1970 - $0 }
     }
 }
 
@@ -183,7 +222,8 @@ final class BlackoutController {
     func toggle() { isActive ? stop() : start() }
 
     func start() {
-        guard !isActive else { return }
+        // While a dialog is open, no other window gets keys or clicks, so a blackout over it couldn't be ended.
+        guard !isActive, NSApp.modalWindow == nil else { return }
         isActive = true
         // Only take focus when every screen is covered, so blacking out a second display never
         // pulls focus from a fullscreen game on the main one.
@@ -210,6 +250,7 @@ final class BlackoutController {
         setCursorHidden(false)
         windows.forEach { $0.orderOut(nil) }
         windows = []
+        Hotkey.setEscape(false)
         NSApp.presentationOptions = []
         if tookFocus { NSApp.hide(nil) }   // hand focus back to the previous app
         applyKeepAwake()
@@ -225,7 +266,10 @@ final class BlackoutController {
         let screens = coveredScreens()
         // Only lock down the Dock/menu bar/app switching when every screen is covered;
         // otherwise the uncovered screens should stay usable.
-        NSApp.presentationOptions = tookFocus && screens.count == NSScreen.screens.count
+        let coversAll = tookFocus && screens.count == NSScreen.screens.count
+        // macOS may refuse to give us focus, and then the windows never see Escape. The system-wide one still works.
+        Hotkey.setEscape(coversAll)
+        NSApp.presentationOptions = coversAll
             ? [.hideDock, .hideMenuBar, .disableProcessSwitching] : []
         windows = screens.map { screen in
             let w = BlackWindow(screen: screen)
@@ -325,14 +369,23 @@ enum Hotkey {
     static var current: Choice { choices.first { $0.label == Settings.hotkey } ?? choices[0] }
 
     static var handler: (() -> Void)?
+    static var escapeHandler: (() -> Void)?
     private(set) static var isRegistered = false
     private static var ref: EventHotKeyRef?
+    private static var escapeRef: EventHotKeyRef?
+    private static let signature = OSType(0x424C_4B54)   // 'BLKT'
+    private static let toggleID: UInt32 = 1, escapeID: UInt32 = 2
 
-    static func install(_ handler: @escaping () -> Void) {
+    static func install(_ handler: @escaping () -> Void, escape: @escaping () -> Void) {
         self.handler = handler
+        escapeHandler = escape
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
-            DispatchQueue.main.async { Hotkey.handler?() }
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
+            var id = EventHotKeyID()
+            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                              nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
+            let isEscape = id.id == Hotkey.escapeID
+            DispatchQueue.main.async { isEscape ? Hotkey.escapeHandler?() : Hotkey.handler?() }
             return noErr
         }, 1, &spec, nil, nil)
         apply()
@@ -344,10 +397,21 @@ enum Hotkey {
         ref = nil
         isRegistered = false
         guard current.label != off else { return }
-        let id = EventHotKeyID(signature: OSType(0x424C_4B54), id: 1)   // 'BLKT'
+        let id = EventHotKeyID(signature: signature, id: toggleID)
         let status = RegisterEventHotKey(UInt32(current.key), UInt32(current.carbon),
                                          id, GetApplicationEventTarget(), 0, &ref)
         isRegistered = status == noErr
+    }
+
+    // Takes over Escape everywhere, so only while a blackout covers every screen.
+    static func setEscape(_ on: Bool) {
+        if on, escapeRef == nil {
+            RegisterEventHotKey(UInt32(kVK_Escape), 0, EventHotKeyID(signature: signature, id: escapeID),
+                                GetApplicationEventTarget(), 0, &escapeRef)
+        } else if !on, let old = escapeRef {
+            UnregisterEventHotKey(old)
+            escapeRef = nil
+        }
     }
 }
 
@@ -618,19 +682,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!
     var availableUpdate: Updater.Release?
     var checkingForUpdate = false, updating = false
+    private var launchedQuietly = true
+    private let launchedAt = ProcessInfo.processInfo.systemUptime
 
     func applicationDidFinishLaunching(_ note: Notification) {
+        NSApp.disableRelaunchOnLogin()   // Open at Login is the way to start at login
+        launchedQuietly = Launch.isQuiet(background: CommandLine.arguments.contains("--background"), version: Updater.current,
+                                         lastVersion: Settings.lastVersion, sinceLogin: Launch.sinceLogin)
+
         // Only one copy may run: two would each cover the screen, but only one can own the
         // hotkey, so the other's blackout couldn't be ended. Hand off to the running copy instead.
         let me = NSRunningApplication.current
         if let other = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "local.blackout")
             .first(where: { $0.processIdentifier != me.processIdentifier && !$0.isTerminated }) {
-            if !CommandLine.arguments.contains("--background"), let url = other.bundleURL {
+            if !launchedQuietly, let url = other.bundleURL {
                 NSWorkspace.shared.open(url)   // reopens the running copy, which blacks out
             }
             NSApp.terminate(nil)
             return
         }
+        Settings.lastVersion = Updater.current
         Settings.register()
         let excluded = Settings.excludedDisplays
         let migrated = Settings.migrate(excluded, displays: NSScreen.screens.map { ($0.legacyKey, $0.stableKey) })
@@ -643,7 +714,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         statusItem.menu = menu
 
-        Hotkey.install { [weak self] in self?.blackout.toggle() }
+        Hotkey.install({ [weak self] in self?.blackout.toggle() }, escape: { [weak self] in self?.blackout.stop() })
 
         // First check shortly after launch, then daily.
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in self?.checkForUpdates(manual: false) }
@@ -662,7 +733,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if Settings.endOnLock { self?.blackout.stop() }
         }
 
-        if !CommandLine.arguments.contains("--background") { blackout.start() }
+        if !launchedQuietly { blackout.start() }
     }
 
     // White-outlined black rounded square (matches the Windows tray icon), visible on light and dark menu bars.
@@ -694,7 +765,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // Opening the app again while it's running blacks out again.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        blackout.start()
+        let sinceLaunch = ProcessInfo.processInfo.systemUptime - launchedAt
+        if !Launch.ignoresReopen(quiet: launchedQuietly, sinceLaunch: sinceLaunch, sinceLogin: Launch.sinceLogin) { blackout.start() }
         return false
     }
 

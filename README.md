@@ -4,7 +4,7 @@ A tiny app that turns your screens pure black (`#000000`) — ideal for OLED dis
 It covers the entire display (menu bar/notch on macOS, taskbar on Windows), hides the cursor,
 and shows a brief "Press escape to exit" hint that fades away.
 
-Opening Blackout blacks out immediately. Afterwards it stays in the menu bar (macOS) / system tray
+Opening Blackout blacks out immediately (on macOS, not the first time a new version runs or within two minutes of logging in). Afterwards it stays in the menu bar (macOS) / system tray
 (Windows and Linux) so you can black out again with a global hotkey. See [Linux setup](#linux) below.
 
 | | macOS | Windows / Linux |
