@@ -548,15 +548,16 @@ sealed class Controller : ApplicationContext
     readonly HotkeyWindow hotkey;
     readonly Timer autoExit = new Timer();
     readonly Timer settle = new Timer { Interval = 1000 };
+    readonly Timer announce = new Timer { Interval = RetryMs };   // runs only while a notification waits for a game to end
     readonly Timer updateCheck = new Timer { Interval = 10000 };   // first check shortly after launch, then daily
     readonly SynchronizationContext ui = SynchronizationContext.Current;
     static readonly Font BoldMenuFont = new Font(SystemFonts.MenuFont, FontStyle.Bold);
-    bool active, coverExcluded, repairing, checkingForUpdate, updating;
+    bool active, tookFocus, coverExcluded, repairing, checkingForUpdate, updating;
     int updateRetries;
     Action afterBlackout;   // finishes an update that was downloaded during a blackout
     Updater.Release availableUpdate;
     string notifiedVersion;
-    long startedAt;
+    long startedAt, repairedAt = -1000;
     Point anchor;
 
     public Controller()
@@ -567,6 +568,7 @@ sealed class Controller : ApplicationContext
         KeepOpenOnClick(tray.ContextMenuStrip);
         tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) Toggle(); };
         autoExit.Tick += (s, e) => Stop();
+        announce.Tick += (s, e) => { announce.Stop(); NotifyUpdate(); };
         updateCheck.Tick += (s, e) => UpdateTick();
         if (Settings.AutoUpdate && !Updater.IsDevBuild) updateCheck.Start();
         // Games change resolution often, so this must not take focus or uncover a screen. Windows can still be
@@ -613,12 +615,17 @@ sealed class Controller : ApplicationContext
     public void Toggle() { if (active) Stop(); else Start(); }
     public void RequestStop() { ui.Post(delegate { Stop(); }, null); }
 
-    // Puts back a black window that something minimized.
+    // Puts back a black window that something minimized: at once, then about once a second if it keeps happening.
     public void RequestRepair()
     {
         if (repairing) return;
+        if (Clock.Milliseconds - repairedAt < 1000) { settle.Start(); return; }
         repairing = true;
-        ui.Post(delegate { repairing = false; if (active) CoverScreens(true); }, null);
+        ui.Post(delegate
+        {
+            try { if (active) CoverScreens(true); }
+            finally { repairedAt = Clock.Milliseconds; repairing = false; }
+        }, null);
     }
 
     public void Start()
@@ -627,7 +634,7 @@ sealed class Controller : ApplicationContext
         if (active)
         {
             CoverScreens(true);
-            if (forms.Count > 0 && forms.Count == Screen.AllScreens.Length) PrimaryForm().Activate();
+            TakeFocusIfAllCovered();
             return;
         }
         active = true;
@@ -637,15 +644,20 @@ sealed class Controller : ApplicationContext
         // Only take the keyboard when every screen is covered, so blacking out a second display
         // never pulls focus from (and minimizes) a fullscreen game on the main one.
         CoverScreens(false);
-        bool coversAll = forms.Count == Screen.AllScreens.Length;
-        if (coversAll && forms.Count > 0) PrimaryForm().Activate();
-        if (forms.Count > 0) PrimaryForm().Flash(coversAll ? "Press escape to exit"
+        TakeFocusIfAllCovered();
+        if (forms.Count > 0) PrimaryForm().Flash(tookFocus ? "Press escape to exit"
             : hotkey.Registered ? "Press " + Settings.Hotkey + " to exit" : "Click here, then press escape to exit",
             "Segoe UI", 28, 2500);
         ApplyKeepAwake();
         ResetAutoExit();
         startedAt = Clock.Milliseconds;
         anchor = Cursor.Position;
+    }
+
+    void TakeFocusIfAllCovered()
+    {
+        tookFocus = forms.Count > 0 && forms.Count == Screen.AllScreens.Length;
+        if (tookFocus) PrimaryForm().Activate();
     }
 
     public void Stop()
@@ -662,10 +674,10 @@ sealed class Controller : ApplicationContext
             var finish = afterBlackout;
             afterBlackout = null;
             ui.Post(delegate { finish(); }, null);
+            return;   // about to restart, so there's nothing to announce
         }
-        if (!Settings.ShownTrayTip)
+        if (!Settings.ShownTrayTip && !InFullScreenApp)
         {
-            if (InFullScreenApp) return;   // back in a game; show it another time
             Settings.ShownTrayTip = true;
             Settings.Save();
             tray.ShowBalloonTip(5000, "Blackout is still running",
@@ -704,6 +716,7 @@ sealed class Controller : ApplicationContext
     {
         var old = new List<BlackForm>(forms);
         bool hadFocus = forms.Contains(Form.ActiveForm);
+        int created = 0;
         forms.Clear();
         foreach (var s in Screen.AllScreens)
         {
@@ -711,11 +724,13 @@ sealed class Controller : ApplicationContext
             var form = old.FirstOrDefault(f => f.DisplayKey == id || (id == s.DeviceName && f.Bounds == s.Bounds));
             if (form == null && !ShouldCover(s.DeviceName, id, Settings.ExcludedDisplays, coverExcluded, changing)) continue;
             if (form != null && !coverExcluded && Settings.ExcludedDisplays.Contains(id)) continue;
-            if (form == null) form = new BlackForm(this, id, s.Bounds); else old.Remove(form);
+            if (form == null) { form = new BlackForm(this, id, s.Bounds); created++; } else old.Remove(form);
             forms.Add(form);
             form.Cover(s.Bounds);
         }
-        if (hadFocus && forms.Count > 0 && !forms.Contains(Form.ActiveForm)) PrimaryForm().Activate();
+        // Also when every screen is covered again after the only display was away, so Escape still works.
+        bool returned = tookFocus && old.Count == 0 && created == Screen.AllScreens.Length;
+        if ((hadFocus || returned) && forms.Count > 0 && !forms.Contains(Form.ActiveForm)) PrimaryForm().Activate();
         foreach (var f in old) f.Dispose();
     }
 
@@ -800,7 +815,7 @@ sealed class Controller : ApplicationContext
     void NotifyUpdate()
     {
         if (active || availableUpdate == null || notifiedVersion == availableUpdate.Version) return;
-        if (InFullScreenApp) { updateCheck.Interval = RetryMs; return; }
+        if (InFullScreenApp) { announce.Start(); return; }
         notifiedVersion = availableUpdate.Version;
         tray.ShowBalloonTip(5000, "Blackout " + availableUpdate.Version + " is available",
             "Right-click the tray icon and choose Update to install it.", ToolTipIcon.None);
@@ -889,7 +904,10 @@ sealed class Controller : ApplicationContext
                 if (!active) return;
                 coverExcluded = false;
                 CoverScreens(false);
-                if (forms.Count == 0) Stop();   // nothing left to black out
+                if (forms.Count == 0) { CloseMenu(); Stop(); return; }   // nothing left to black out
+                // The menu must not stay lit on, or stuck behind, a black screen.
+                if (forms.Any(f => f.Bounds.IntersectsWith(tray.ContextMenuStrip.Bounds))) CloseMenu();
+                TakeFocusIfAllCovered();
             };
             displays.DropDownItems.Add(item);
         }
@@ -921,7 +939,7 @@ sealed class Controller : ApplicationContext
                 foreach (ToolStripMenuItem other in hotkeys.DropDownItems) other.Checked = other == o;
                 var previous = Settings.Hotkey;
                 Settings.Hotkey = choice;
-                if (!SetHotkey() && hotkey.Registered)   // the previous one still works
+                if (!SetHotkey() && (hotkey.Registered || previous == HotkeyWindow.Off))   // keep the previous choice
                 {
                     Settings.Hotkey = previous;
                     foreach (ToolStripMenuItem other in hotkeys.DropDownItems) other.Checked = other.Text == previous;
@@ -979,6 +997,7 @@ sealed class Controller : ApplicationContext
         afterBlackout = null;
         Stop();
         updateCheck.Stop();
+        announce.Stop();
         tray.Visible = false;
         hotkey.Dispose();
         ExitThread();

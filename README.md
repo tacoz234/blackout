@@ -101,7 +101,7 @@ All saved between launches:
 - **Displays** — choose which monitors to black out (e.g. only the second one while you work on the main one). If none of the chosen ones are connected when you start, all displays are covered.
 - **Auto-exit** — end the blackout after 15 min – 4 hours.
 - **Keep display awake** *(on by default)* — prevents display/system sleep while blacked out.
-- **Exit on mouse move or any key** — screensaver-style. When only some displays are covered, this means the mouse moving over a black screen, or a key pressed after clicking one. Modifier keys alone (Ctrl, Alt, Shift) don't count, so the hotkey still works.
+- **Exit on mouse move or any key** — screensaver-style. When only some displays are covered, it reacts to the mouse moving over or clicking a black screen, not to keys used on the other displays. Modifier keys alone (Ctrl, Alt, Shift) don't count, so the hotkey still works.
 - **Hotkey** *(Windows and macOS)* — pick another shortcut or turn it off. On Linux, change it in your desktop's keyboard settings.
 - **Show clock on mouse move** — briefly shows the time on the screen under the cursor, then fades back to black.
 - **Use 24-hour clock** — choose `13:05` when enabled, or `1:05 PM` when disabled (the default), on all platforms.
