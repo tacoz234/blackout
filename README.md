@@ -13,9 +13,10 @@ Opening Blackout blacks out immediately (on macOS, not the first time a new vers
 | End blackout | Escape or ⌘Q | Escape or Alt+F4 |
 | Options & quit | menu bar icon | right-click the tray icon |
 
-**Gaming on another display:** if only some displays are blacked out, Blackout never takes focus,
-so a fullscreen game on the uncovered display keeps running. End it with the hotkey, or click the black screen and press Escape.
-Blackout uses essentially no CPU, whether idle in the tray/menu bar or blacked out: it doesn't poll, it just waits for events.
+**Gaming on another display:** if only some displays are blacked out, starting or ending the blackout doesn't take focus,
+so a fullscreen game on the uncovered display keeps running. Use the hotkey: clicking the tray icon, its menu, or the black screen
+does take focus from the game. If the blacked-out display turns off or disconnects, the blackout waits for it and never moves to the game's display.
+Blackout uses essentially no CPU once it's in the tray/menu bar or the screen is black: it waits for events instead of polling.
 
 ## Linux
 
@@ -97,10 +98,10 @@ dbus-run-session -- xvfb-run -a /usr/bin/python3 -m unittest discover -s linux -
 
 All saved between launches:
 
-- **Displays** — choose which monitors to black out (e.g. only the second one while you work on the main one).
+- **Displays** — choose which monitors to black out (e.g. only the second one while you work on the main one). If none of the chosen ones are connected when you start, all displays are covered.
 - **Auto-exit** — end the blackout after 15 min – 4 hours.
 - **Keep display awake** *(on by default)* — prevents display/system sleep while blacked out.
-- **Exit on mouse move or any key** — screensaver-style. Modifier keys alone (Ctrl, Alt, Shift) don't count, so the hotkey still works.
+- **Exit on mouse move or any key** — screensaver-style. When only some displays are covered, it reacts to the mouse moving over or clicking a black screen, not to keys used on the other displays. Modifier keys alone (Ctrl, Alt, Shift) don't count, so the hotkey still works.
 - **Hotkey** *(Windows and macOS)* — pick another shortcut or turn it off. On Linux, change it in your desktop's keyboard settings.
 - **Show clock on mouse move** — briefly shows the time on the screen under the cursor, then fades back to black.
 - **Use 24-hour clock** — choose `13:05` when enabled, or `1:05 PM` when disabled (the default), on all platforms.
@@ -113,7 +114,7 @@ All saved between launches:
 Blackout checks GitHub for a new release shortly after it starts and once a day after that.
 When one is out, **Update to Blackout x.y.z** appears at the top of the tray/menu-bar menu (Windows also shows a notification).
 Click it and Blackout downloads the new version, checks that it was signed with the maintainer's release key (kept off GitHub),
-installs it in place, and restarts. An unsigned or altered update is refused. Update notifications wait until a blackout ends. You can also choose **Check for updates** from the menu at any time.
+installs it in place, and restarts. An unsigned or altered update is refused. Update notifications wait until a blackout ends (on Windows, automatic checks and their notifications also wait for a fullscreen game). You can also choose **Check for updates** from the menu at any time.
 The only network request is to the GitHub API for this repository's latest release; turn off
 **Check for updates automatically** to stop it. On macOS the app must be in a folder you can write to (like Applications).
 

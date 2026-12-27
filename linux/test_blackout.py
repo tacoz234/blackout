@@ -237,6 +237,19 @@ class Behavior(unittest.TestCase):
         self.app.monitors_changed()
         self.assertTrue(self.app.covers)
 
+    def test_blackout_does_not_jump_to_an_excluded_monitor(self):
+        monitor = self.app.monitors()[0]
+        with patch.object(self.app, 'monitor_key', side_effect=lambda m, i: str(i)):
+            self.app.settings['excluded'] = ['0']
+            with patch.object(self.app, 'monitors', return_value=[monitor, monitor]), \
+                    patch.object(self.app.display, 'get_monitor', return_value=monitor, create=True):
+                self.app.start()
+                self.assertEqual(len(self.app.covers), 1)
+            with patch.object(self.app, 'monitors', return_value=[monitor]):
+                self.app.monitors_changed()
+            self.assertTrue(self.app.active)
+            self.assertFalse(self.app.covers)
+
     def test_exit_hint_names_only_a_working_shortcut(self):
         self.assertEqual(self.app.exit_hint(False), 'Press Escape to exit')
         for label, expected in [('Meta+F9', 'Press Meta+F9 to exit'), ('', 'Click here, then press Escape to exit')]:

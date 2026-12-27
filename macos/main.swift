@@ -204,6 +204,7 @@ final class BlackoutController {
     private var layout: [CGDirectDisplayID: NSRect] = [:]   // the displays when `windows` was built
     private var autoExitTimer: Timer?
     private var tookFocus = false
+    private var coverExcluded = false
     private var startedAt = Date()
     private var anchor = NSPoint.zero
     private var assertion: IOPMAssertionID = 0
@@ -226,6 +227,9 @@ final class BlackoutController {
         // While a dialog is open, no other window gets keys or clicks, so a blackout over it couldn't be ended.
         guard !isActive, NSApp.modalWindow == nil else { return }
         isActive = true
+        // Choosing no connected display means all of them, but only when starting. If the chosen display
+        // disconnects later, the blackout must not jump to the one with the game on it.
+        coverExcluded = NSScreen.screens.allSatisfy { Settings.excludedDisplays.contains($0.stableKey) }
         // Only take focus when every screen is covered, so blacking out a second display never
         // pulls focus from a fullscreen game on the main one.
         tookFocus = coveredScreens().count == NSScreen.screens.count
@@ -257,8 +261,7 @@ final class BlackoutController {
     }
 
     private func coveredScreens() -> [NSScreen] {
-        let screens = NSScreen.screens.filter { !Settings.excludedDisplays.contains($0.stableKey) }
-        return screens.isEmpty ? NSScreen.screens : screens
+        NSScreen.screens.filter { coverExcluded || !Settings.excludedDisplays.contains($0.stableKey) }
     }
 
     // Closes every black window the app has, not just the ones in `windows`. One left behind would be hidden
@@ -288,6 +291,13 @@ final class BlackoutController {
             return w
         }
         if tookFocus { primaryWindow?.makeKey() }
+    }
+
+    // Called when the chosen displays change in the menu.
+    func displaysChosen() {
+        guard isActive else { return }
+        coverExcluded = false
+        if coveredScreens().isEmpty { stop() } else { buildWindows() }   // stop if there's nothing left to black out
     }
 
     // Hiding the menu bar counts as a screen change too, so only rebuild when the displays really changed.
@@ -872,7 +882,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 var excluded = Settings.excludedDisplays
                 if excluded.remove(key) == nil { excluded.insert(key) }
                 Settings.excludedDisplays = excluded
-                if self?.blackout.isActive == true { self?.blackout.buildWindows() }
+                self?.blackout.displaysChosen()
             })
         }
         menu.addItem(submenu("Displays", displays))
