@@ -201,6 +201,7 @@ final class BlackView: NSView {
 final class BlackoutController {
     private(set) var isActive = false
     private var windows: [BlackWindow] = []
+    private var layout: [CGDirectDisplayID: NSRect] = [:]   // the displays when `windows` was built
     private var autoExitTimer: Timer?
     private var tookFocus = false
     private var startedAt = Date()
@@ -248,8 +249,7 @@ final class BlackoutController {
         cursorTimer?.invalidate()
         cursorTimer = nil
         setCursorHidden(false)
-        windows.forEach { $0.orderOut(nil) }
-        windows = []
+        closeWindows()
         Hotkey.setEscape(false)
         NSApp.presentationOptions = []
         if tookFocus { NSApp.hide(nil) }   // hand focus back to the previous app
@@ -261,8 +261,16 @@ final class BlackoutController {
         return screens.isEmpty ? NSScreen.screens : screens
     }
 
+    // Closes every black window the app has, not just the ones in `windows`. One left behind would be hidden
+    // with the app, then cover the screen again, with nothing to end it, once a dialog brought the app back.
+    private func closeWindows() {
+        windows = []
+        NSApp.windows.filter { $0 is BlackWindow }.forEach { $0.close() }
+    }
+
     func buildWindows() {
-        windows.forEach { $0.orderOut(nil) }
+        closeWindows()
+        layout = Self.currentLayout
         let screens = coveredScreens()
         // Only lock down the Dock/menu bar/app switching when every screen is covered;
         // otherwise the uncovered screens should stay usable.
@@ -280,6 +288,15 @@ final class BlackoutController {
             return w
         }
         if tookFocus { primaryWindow?.makeKey() }
+    }
+
+    // Hiding the menu bar counts as a screen change too, so only rebuild when the displays really changed.
+    func screensChanged() {
+        if isActive && layout != Self.currentLayout { buildWindows() }
+    }
+
+    private static var currentLayout: [CGDirectDisplayID: NSRect] {
+        Dictionary(NSScreen.screens.map { ($0.displayID, $0.frame) }, uniquingKeysWith: { first, _ in first })
     }
 
     func resetTimer() {
@@ -725,7 +742,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            if self?.blackout.isActive == true { self?.blackout.buildWindows() }
+            // Hiding the menu bar posts this from inside buildWindows(), so wait for that to finish.
+            DispatchQueue.main.async { self?.blackout.screensChanged() }
         }
         DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
