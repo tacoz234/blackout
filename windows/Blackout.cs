@@ -580,7 +580,7 @@ sealed class Controller : ApplicationContext
             settle.Stop();
             settle.Start();
         };
-        settle.Tick += (s, e) => { settle.Stop(); if (active) CoverScreens(true); };
+        settle.Tick += (s, e) => { settle.Stop(); if (active) CoverScreens(true); repairedAt = Clock.Milliseconds; };
         SystemEvents.SessionSwitch += (s, e) =>
         {
             if (e.Reason == SessionSwitchReason.SessionLock && Settings.EndOnLock) Stop();
@@ -814,7 +814,7 @@ sealed class Controller : ApplicationContext
     // Announces each version once, waiting for a blackout or game to end so the notification doesn't get in the way.
     void NotifyUpdate()
     {
-        if (active || availableUpdate == null || notifiedVersion == availableUpdate.Version) return;
+        if (active || updating || availableUpdate == null || notifiedVersion == availableUpdate.Version) return;
         if (InFullScreenApp) { announce.Start(); return; }
         notifiedVersion = availableUpdate.Version;
         tray.ShowBalloonTip(5000, "Blackout " + availableUpdate.Version + " is available",
@@ -906,7 +906,7 @@ sealed class Controller : ApplicationContext
                 CoverScreens(false);
                 if (forms.Count == 0) { CloseMenu(); Stop(); return; }   // nothing left to black out
                 // The menu must not stay lit on, or stuck behind, a black screen.
-                if (forms.Any(f => f.Bounds.IntersectsWith(tray.ContextMenuStrip.Bounds))) CloseMenu();
+                if (forms.Any(f => f.Bounds.IntersectsWith(tray.ContextMenuStrip.Bounds) || f.Bounds.IntersectsWith(displays.DropDown.Bounds))) CloseMenu();
                 TakeFocusIfAllCovered();
             };
             displays.DropDownItems.Add(item);
