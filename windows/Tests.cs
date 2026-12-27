@@ -75,9 +75,20 @@ static class Tests
         var map = new[] { new KeyValuePair<string, string>(@"\\.\DISPLAY1", "one"), new KeyValuePair<string, string>(@"\\.\DISPLAY2", "two") };
         Check(DisplayId.Migrate(excluded, map) && excluded.SetEquals(new[] { "two", "keep" }), "old display names are converted");
         Check(!DisplayId.Migrate(excluded, map), "conversion happens once");
+
+        var chosen = new HashSet<string> { "game" };
+        Check(Covers("oled", chosen, false, true) && !Covers("game", chosen, false, true), "only chosen displays are covered");
+        Check(Covers("game", chosen, true, false), "choosing no connected display covers them all");
+        Check(!Controller.ShouldCover("DISPLAY1", "DISPLAY1", chosen, false, true), "an unidentified display isn't covered mid-blackout");
+        Check(Controller.ShouldCover("DISPLAY1", "DISPLAY1", new HashSet<string>(), false, true), "unless none are excluded");
         var ids = new HashSet<string>();
         foreach (var s in Screen.AllScreens) ids.Add(DisplayId.Of(s));
         Check(ids.Count == Screen.AllScreens.Length, "every attached display has its own id");
+    }
+
+    static bool Covers(string id, HashSet<string> excluded, bool coverExcluded, bool changing)
+    {
+        return Controller.ShouldCover("DISPLAY1", id, excluded, coverExcluded, changing);
     }
 
     static void KeyTests()

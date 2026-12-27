@@ -163,6 +163,7 @@ class Blackout(Gtk.Application):
         super().__init__(application_id=application_id, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
         self.active = False  # Can be true with no covers while the only monitor is disconnected.
         self.covers = []
+        self.cover_excluded = False
         self.controls = None
         self.desktop = None
         self.use_integrations = integrations
@@ -276,6 +277,9 @@ class Blackout(Gtk.Application):
         if self.controls:
             self.controls.hide()
         self.started_at = time.monotonic()
+        # Choosing no connected monitor means all of them, but only when starting. If the chosen monitor
+        # disconnects later, the blackout must not jump to the one with the game on it.
+        self.cover_excluded = all(self.monitor_key(m, i) in self.settings['excluded'] for i, m in enumerate(self.monitors()))
         partial = self.build_covers()
         self.covers[0].flash(self.exit_hint(partial))
         self.apply_awake()
@@ -290,16 +294,17 @@ class Blackout(Gtk.Application):
 
     def build_covers(self):
         """Cover the chosen monitors, replacing any existing covers. Returns whether some stay visible."""
-        self.dispose_covers()
+        old, self.covers = self.covers, []
         monitors = self.monitors()
-        chosen = [(i, m) for i, m in enumerate(monitors) if self.monitor_key(m, i) not in self.settings['excluded']]
-        if not chosen:
-            chosen = list(enumerate(monitors))
+        chosen = [(i, m) for i, m in enumerate(monitors)
+                  if self.cover_excluded or self.monitor_key(m, i) not in self.settings['excluded']]
         partial = len(chosen) < len(monitors)
         for index, _monitor in chosen:
             window = Cover(self, index, partial)
             self.covers.append(window)
             window.show_all()
+        for window in old:  # last, so the desktop doesn't show through in between
+            window.dispose()
         return partial
 
     def dispose_covers(self):
@@ -389,7 +394,10 @@ class Blackout(Gtk.Application):
             self.settings['excluded'].append(key)
         self.save()
         if self.active:
+            self.cover_excluded = False
             self.build_covers()
+            if not self.covers:  # nothing left to black out
+                self.stop()
         self.refresh_menu()
 
     def set_minutes(self, _item, minutes):
@@ -558,7 +566,7 @@ class Blackout(Gtk.Application):
                     self.update = release
                 self.update_status = error or ('Update available: ' + release['version'] if release else 'Up to date')
                 self.refresh_menu()
-                if manual:
+                if manual and not self.active:  # the result also shows in the menu and Options
                     self.notified_version = release['version'] if release else self.notified_version
                     self.notify('Blackout updates', self.update_status)
                 else:

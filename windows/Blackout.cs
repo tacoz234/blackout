@@ -316,6 +316,13 @@ static class Updater
     }
 }
 
+// Time that only moves forward. The computer's clock can go back (daylight saving, time sync).
+static class Clock
+{
+    static readonly Stopwatch watch = Stopwatch.StartNew();
+    public static long Milliseconds { get { return watch.ElapsedMilliseconds; } }
+}
+
 sealed class BlackForm : Form
 {
     const int Gray = 153;
@@ -324,25 +331,33 @@ sealed class BlackForm : Form
     // the cursor over our tray menu and dialogs while another display is blacked out.
     static readonly Cursor BlankCursor = new Cursor(CreateCursor(IntPtr.Zero, 0, 0, 32, 32,
         Enumerable.Repeat((byte)0xFF, 128).ToArray(), new byte[128]));
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int command);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int width, int height, int flags);
+    const int WS_EX_TOPMOST = 0x8, WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x08000000;
+    const int SW_SHOWNOACTIVATE = 4, SWP_NOACTIVATE = 0x10, SWP_SHOWWINDOW = 0x40;
+    const int WM_SIZE = 0x5, WM_NCHITTEST = 0x84, WM_SYSCOMMAND = 0x112, WM_MOUSEMOVE = 0x200;
+    const int SIZE_MINIMIZED = 1, SC_MINIMIZE = 0xF020, HTCLIENT = 1;
+
+    public readonly string DisplayKey;   // the DisplayId of the monitor this covers
     readonly Controller owner;
     readonly Label overlay;
-    readonly Timer fadeTimer = new Timer { Interval = 16 };
+    readonly Timer fadeTimer = new Timer();
     readonly float scale;
-    DateTime fadeAt;
+    long fadeAt;
+    bool fading;
     Font font;
 
-    public BlackForm(Controller owner, Screen screen)
+    public BlackForm(Controller owner, string displayKey, Rectangle bounds)
     {
         this.owner = owner;
+        DisplayKey = displayKey;
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
-        Bounds = screen.Bounds;            // full bounds, incl. taskbar area
+        Bounds = bounds;                   // full bounds, incl. taskbar area
         BackColor = Color.Black;
         Cursor = BlankCursor;
-        TopMost = true;                    // above the taskbar and other windows
         ShowInTaskbar = false;
         KeyPreview = true;
-        DoubleBuffered = true;
         using (var g = CreateGraphics()) scale = g.DpiX / 96f;
 
         overlay = new Label { AutoSize = true, BackColor = Color.Black, Visible = false };
@@ -359,9 +374,46 @@ sealed class BlackForm : Form
     // The controller activates a window explicitly when it should take the keyboard.
     protected override bool ShowWithoutActivation { get { return true; } }
 
-    // Shows centered text, holds it, then fades it to black over 1s. Calling again restarts the hold.
-    public void Flash(string text, string fontName, float px, double holdSeconds)
+    // Above the taskbar and other windows. Set here because Form.TopMost takes the keyboard when shown, despite
+    // ShowWithoutActivation. The other styles stop Windows from choosing a black window as the next one to
+    // activate (when a game closes, say) and keep it out of Alt+Tab.
+    protected override CreateParams CreateParams
     {
+        get
+        {
+            var p = base.CreateParams;
+            p.ExStyle |= WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            return p;
+        }
+    }
+
+    // Covers the given area, on top and not minimized, without taking focus.
+    public void Cover(Rectangle bounds)
+    {
+        if (!Visible) Show();
+        if (WindowState == FormWindowState.Minimized) ShowWindow(Handle, SW_SHOWNOACTIVATE);
+        SetWindowPos(Handle, new IntPtr(-1), bounds.X, bounds.Y, bounds.Width, bounds.Height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        switch (m.Msg)
+        {
+            // A game mouse can send thousands of these a second, so skip WinForms' handling where it adds nothing.
+            case WM_NCHITTEST: m.Result = new IntPtr(HTCLIENT); return;
+            case WM_MOUSEMOVE: if (!Controller.WatchesMouse) return; break;
+            // A minimized window would leave its screen lit while the blackout is still on.
+            case WM_SYSCOMMAND: if (((long)m.WParam & 0xFFF0) == SC_MINIMIZE) return; break;
+            case WM_SIZE: if ((long)m.WParam == SIZE_MINIMIZED) owner.RequestRepair(); break;
+        }
+        base.WndProc(ref m);
+    }
+
+    // Shows centered text, holds it, then fades it to black over 1s. Calling again restarts the hold.
+    public void Flash(string text, string fontName, float px, int holdMilliseconds)
+    {
+        fadeAt = Clock.Milliseconds + holdMilliseconds;
+        if (overlay.Visible && !fading && overlay.Text == text) return;   // already lit; the timer sees the new time
         if (font == null || font.Name != fontName || font.Size != px * scale)
         {
             var old = font;
@@ -374,15 +426,19 @@ sealed class BlackForm : Form
         overlay.Size = overlay.PreferredSize;
         overlay.Location = new Point((ClientSize.Width - overlay.Width) / 2, (ClientSize.Height - overlay.Height) / 2);
         overlay.Visible = true;
-        fadeAt = DateTime.Now.AddSeconds(holdSeconds);
+        fading = false;
+        fadeTimer.Interval = holdMilliseconds;   // nothing to do until the fade starts
         fadeTimer.Start();
     }
 
     void FadeTick(object sender, EventArgs e)
     {
-        double t = (DateTime.Now - fadeAt).TotalSeconds;
-        if (t >= 1.0) { overlay.Visible = false; fadeTimer.Stop(); return; }
-        if (t > 0) { int v = (int)(Gray * (1 - t)); overlay.ForeColor = Color.FromArgb(v, v, v); }
+        long elapsed = Clock.Milliseconds - fadeAt;
+        if (elapsed < 0) { fadeTimer.Interval = (int)-elapsed; return; }
+        if (elapsed >= 1000) { overlay.Visible = false; fadeTimer.Stop(); return; }
+        if (!fading) { fading = true; fadeTimer.Interval = 33; }
+        int v = (int)(Gray * (1000 - elapsed) / 1000);
+        overlay.ForeColor = Color.FromArgb(v, v, v);
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -410,13 +466,14 @@ sealed class BlackForm : Form
     protected override void OnMouseDown(MouseEventArgs e)
     {
         if (Settings.ExitOnInput) owner.RequestStop();
+        else Activate();   // a click is how to give this window the keyboard, so Escape works
         base.OnMouseDown(e);
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        // Alt+F4 ends the blackout instead of closing a single screen.
-        if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; owner.RequestStop(); }
+        // Alt+F4, or another program closing this window, ends the blackout instead of closing a single screen.
+        if (e.CloseReason != CloseReason.WindowsShutDown) { e.Cancel = true; owner.RequestStop(); }
         base.OnFormClosing(e);
     }
 
@@ -439,6 +496,8 @@ sealed class HotkeyWindow : NativeWindow, IDisposable
     public static readonly string[] Choices = { "Ctrl+Alt+B", "Ctrl+Alt+Shift+B", "Ctrl+Shift+F12", Off };
 
     readonly Action onPress;
+    int id = 1;
+    string current;
     public bool Registered { get; private set; }
 
     public HotkeyWindow(Action onPress)
@@ -447,17 +506,23 @@ sealed class HotkeyWindow : NativeWindow, IDisposable
         CreateHandle(new CreateParams());
     }
 
-    // Returns false if another app already owns the hotkey.
+    // Returns false, keeping the hotkey in use so far, if another app already owns this one.
     public bool Set(string choice)
     {
-        if (Registered) UnregisterHotKey(Handle, 1);
-        Registered = false;
-        if (choice == Off) return true;
-        int mods = MOD_CONTROL | MOD_NOREPEAT;
-        if (choice.Contains("Alt+")) mods |= MOD_ALT;
-        if (choice.Contains("Shift+")) mods |= MOD_SHIFT;
-        Registered = RegisterHotKey(Handle, 1, mods, (int)(choice.EndsWith("F12") ? Keys.F12 : Keys.B));
-        return Registered;
+        if (Registered && choice == current) return true;
+        int next = id == 1 ? 2 : 1;
+        if (choice != Off)
+        {
+            int mods = MOD_CONTROL | MOD_NOREPEAT;
+            if (choice.Contains("Alt+")) mods |= MOD_ALT;
+            if (choice.Contains("Shift+")) mods |= MOD_SHIFT;
+            if (!RegisterHotKey(Handle, next, mods, (int)(choice.EndsWith("F12") ? Keys.F12 : Keys.B))) return false;
+        }
+        if (Registered) UnregisterHotKey(Handle, id);
+        id = next;
+        current = choice;
+        Registered = choice != Off;
+        return true;
     }
 
     protected override void WndProc(ref Message m)
@@ -466,7 +531,7 @@ sealed class HotkeyWindow : NativeWindow, IDisposable
         base.WndProc(ref m);
     }
 
-    public void Dispose() { UnregisterHotKey(Handle, 1); DestroyHandle(); }
+    public void Dispose() { if (Registered) UnregisterHotKey(Handle, id); DestroyHandle(); }
 }
 
 sealed class Controller : ApplicationContext
@@ -475,32 +540,45 @@ sealed class Controller : ApplicationContext
     [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint flags);
     [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
     [DllImport("kernel32.dll")] static extern bool SetProcessWorkingSetSize(IntPtr process, IntPtr min, IntPtr max);
+    [DllImport("shell32.dll")] static extern int SHQueryUserNotificationState(out int state);
+    const int DayMs = 24 * 60 * 60 * 1000, RetryMs = 10 * 60 * 1000, MaxRetries = 24;
 
     readonly List<BlackForm> forms = new List<BlackForm>();
     readonly NotifyIcon tray;
     readonly HotkeyWindow hotkey;
     readonly Timer autoExit = new Timer();
+    readonly Timer settle = new Timer { Interval = 1000 };
     readonly Timer updateCheck = new Timer { Interval = 10000 };   // first check shortly after launch, then daily
     readonly SynchronizationContext ui = SynchronizationContext.Current;
     static readonly Font BoldMenuFont = new Font(SystemFonts.MenuFont, FontStyle.Bold);
-    bool active, checkingForUpdate, updating;
+    bool active, coverExcluded, repairing, checkingForUpdate, updating;
+    int updateRetries;
+    Action afterBlackout;   // finishes an update that was downloaded during a blackout
     Updater.Release availableUpdate;
     string notifiedVersion;
-    DateTime startedAt;
+    long startedAt;
     Point anchor;
 
     public Controller()
     {
         hotkey = new HotkeyWindow(Toggle);
         tray = new NotifyIcon { Icon = MakeTrayIcon(), Text = "Blackout", Visible = true, ContextMenuStrip = new ContextMenuStrip() };
-        tray.ContextMenuStrip.Opening += (s, e) => BuildMenu();
+        tray.ContextMenuStrip.Opening += (s, e) => { BuildMenu(); e.Cancel = false; };   // the first time it was empty, which cancels
         KeepOpenOnClick(tray.ContextMenuStrip);
         tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) Toggle(); };
         autoExit.Tick += (s, e) => Stop();
-        updateCheck.Tick += (s, e) => { updateCheck.Interval = 24 * 60 * 60 * 1000; CheckForUpdates(false); };
+        updateCheck.Tick += (s, e) => UpdateTick();
         if (Settings.AutoUpdate && !Updater.IsDevBuild) updateCheck.Start();
-        // Games change resolution often; rebuild without grabbing focus unless we already had it.
-        SystemEvents.DisplaySettingsChanged += (s, e) => { if (active) BuildForms(forms.Contains(Form.ActiveForm)); };
+        // Games change resolution often, so this must not take focus or uncover a screen. Windows can still be
+        // moving windows and naming displays when it says something changed, so look again once that's over.
+        SystemEvents.DisplaySettingsChanged += (s, e) =>
+        {
+            if (!active) return;
+            CoverScreens(true);
+            settle.Stop();
+            settle.Start();
+        };
+        settle.Tick += (s, e) => { settle.Stop(); if (active) CoverScreens(true); };
         SystemEvents.SessionSwitch += (s, e) =>
         {
             if (e.Reason == SessionSwitchReason.SessionLock && Settings.EndOnLock) Stop();
@@ -510,10 +588,11 @@ sealed class Controller : ApplicationContext
         Application.Idle += TrimOnceIdle;
     }
 
-    void SetHotkey()
+    bool SetHotkey()
     {
-        if (!hotkey.Set(Settings.Hotkey))
-            tray.ShowBalloonTip(5000, "Blackout", Settings.Hotkey + " is used by another app. Right-click the tray icon to choose another hotkey.", ToolTipIcon.Warning);
+        if (hotkey.Set(Settings.Hotkey)) return true;
+        tray.ShowBalloonTip(5000, "Blackout", Settings.Hotkey + " is used by another app. Right-click the tray icon to choose another hotkey.", ToolTipIcon.Warning);
+        return false;
     }
 
     void TrimOnceIdle(object sender, EventArgs e)
@@ -522,7 +601,8 @@ sealed class Controller : ApplicationContext
         TrimMemory();
     }
 
-    // Hands startup/blackout memory back to Windows while sitting in the tray.
+    // Hands startup memory back to Windows while sitting in the tray. Not done after a blackout,
+    // when it would only add work just as a game gets the screen back.
     static void TrimMemory()
     {
         GC.Collect();
@@ -533,20 +613,38 @@ sealed class Controller : ApplicationContext
     public void Toggle() { if (active) Stop(); else Start(); }
     public void RequestStop() { ui.Post(delegate { Stop(); }, null); }
 
+    // Puts back a black window that something minimized.
+    public void RequestRepair()
+    {
+        if (repairing) return;
+        repairing = true;
+        ui.Post(delegate { repairing = false; if (active) CoverScreens(true); }, null);
+    }
+
     public void Start()
     {
-        if (active) return;
+        CloseMenu();
+        if (active)
+        {
+            CoverScreens(true);
+            if (forms.Count > 0 && forms.Count == Screen.AllScreens.Length) PrimaryForm().Activate();
+            return;
+        }
         active = true;
+        // Choosing no connected display means all of them, but only when starting. If the chosen display
+        // disconnects later, the blackout must not jump to the one with the game on it.
+        coverExcluded = Screen.AllScreens.All(s => Settings.ExcludedDisplays.Contains(DisplayId.Of(s)));
         // Only take the keyboard when every screen is covered, so blacking out a second display
         // never pulls focus from (and minimizes) a fullscreen game on the main one.
-        bool coversAll = CoveredScreens().Length == Screen.AllScreens.Length;
-        BuildForms(coversAll);
-        PrimaryForm().Flash(coversAll ? "Press escape to exit"
+        CoverScreens(false);
+        bool coversAll = forms.Count == Screen.AllScreens.Length;
+        if (coversAll && forms.Count > 0) PrimaryForm().Activate();
+        if (forms.Count > 0) PrimaryForm().Flash(coversAll ? "Press escape to exit"
             : hotkey.Registered ? "Press " + Settings.Hotkey + " to exit" : "Click here, then press escape to exit",
-            "Segoe UI", 28, 2.5);
+            "Segoe UI", 28, 2500);
         ApplyKeepAwake();
         ResetAutoExit();
-        startedAt = DateTime.Now;
+        startedAt = Clock.Milliseconds;
         anchor = Cursor.Position;
     }
 
@@ -555,18 +653,25 @@ sealed class Controller : ApplicationContext
         if (!active) return;
         active = false;
         autoExit.Stop();
+        settle.Stop();
         foreach (var f in forms) f.Dispose();
         forms.Clear();
         ApplyKeepAwake();
+        if (afterBlackout != null)
+        {
+            var finish = afterBlackout;
+            afterBlackout = null;
+            ui.Post(delegate { finish(); }, null);
+        }
         if (!Settings.ShownTrayTip)
         {
+            if (InFullScreenApp) return;   // back in a game; show it another time
             Settings.ShownTrayTip = true;
             Settings.Save();
             tray.ShowBalloonTip(5000, "Blackout is still running",
                 (hotkey.Registered ? "Press " + Settings.Hotkey + " or click" : "Click") + " the tray icon to black out again. Right-click for options.", ToolTipIcon.None);
         }
         else NotifyUpdate();
-        TrimMemory();
     }
 
     void ResetAutoExit()
@@ -584,19 +689,34 @@ sealed class Controller : ApplicationContext
             : ES_CONTINUOUS);
     }
 
-    static Screen[] CoveredScreens()
+    // Whether to cover a display. While a blackout is on (`changing`), one that Windows can't identify yet is left
+    // alone if any are excluded, as it may be the one with the game on it.
+    internal static bool ShouldCover(string name, string id, HashSet<string> excluded, bool coverExcluded, bool changing)
     {
-        var screens = Screen.AllScreens.Where(s => !Settings.ExcludedDisplays.Contains(DisplayId.Of(s))).ToArray();
-        return screens.Length > 0 ? screens : Screen.AllScreens;
+        if (coverExcluded) return true;
+        if (changing && name == id && excluded.Count > 0) return false;
+        return !excluded.Contains(id);
     }
 
-    void BuildForms(bool activate)
+    // Covers the chosen displays. Windows already in place are kept, and new ones appear before old ones go,
+    // so nothing shows through and focus stays where it is. There may be none if the chosen display is off.
+    void CoverScreens(bool changing)
     {
-        foreach (var f in forms) f.Dispose();
+        var old = new List<BlackForm>(forms);
+        bool hadFocus = forms.Contains(Form.ActiveForm);
         forms.Clear();
-        foreach (var s in CoveredScreens()) forms.Add(new BlackForm(this, s));
-        foreach (var f in forms) f.Show();
-        if (activate) PrimaryForm().Activate();
+        foreach (var s in Screen.AllScreens)
+        {
+            var id = DisplayId.Of(s);
+            var form = old.FirstOrDefault(f => f.DisplayKey == id || (id == s.DeviceName && f.Bounds == s.Bounds));
+            if (form == null && !ShouldCover(s.DeviceName, id, Settings.ExcludedDisplays, coverExcluded, changing)) continue;
+            if (form != null && !coverExcluded && Settings.ExcludedDisplays.Contains(id)) continue;
+            if (form == null) form = new BlackForm(this, id, s.Bounds); else old.Remove(form);
+            forms.Add(form);
+            form.Cover(s.Bounds);
+        }
+        if (hadFocus && forms.Count > 0 && !forms.Contains(Form.ActiveForm)) PrimaryForm().Activate();
+        foreach (var f in old) f.Dispose();
     }
 
     BlackForm PrimaryForm()
@@ -604,17 +724,39 @@ sealed class Controller : ApplicationContext
         return forms.FirstOrDefault(f => f.Bounds == Screen.PrimaryScreen.Bounds) ?? forms[0];
     }
 
+    public static bool WatchesMouse { get { return Settings.ExitOnInput || Settings.ClockOnMove; } }
+
     // Called when the mouse moves over one of the black windows (movement elsewhere is ignored).
     public void MouseMoved(BlackForm form)
     {
-        if (!active) return;
+        if (!active || !WatchesMouse) return;
         var p = Cursor.Position;
         // Ignore the mouse briefly after starting, so the click/hotkey that started it doesn't end it.
-        if ((DateTime.Now - startedAt).TotalSeconds < 1) { anchor = p; return; }
+        if (Clock.Milliseconds - startedAt < 1000) { anchor = p; return; }
         if (Math.Abs(p.X - anchor.X) + Math.Abs(p.Y - anchor.Y) < 6) return;
         anchor = p;
         if (Settings.ExitOnInput) { RequestStop(); return; }
-        if (Settings.ClockOnMove) form.Flash(DateTime.Now.ToString(Settings.Clock24Hour ? "HH:mm" : "h:mm tt", System.Globalization.CultureInfo.InvariantCulture), "Segoe UI Light", 160, 2.0);
+        if (Settings.ClockOnMove) form.Flash(DateTime.Now.ToString(Settings.Clock24Hour ? "HH:mm" : "h:mm tt", System.Globalization.CultureInfo.InvariantCulture), "Segoe UI Light", 160, 2000);
+    }
+
+    // True while a game, video or presentation fills the screen, when a notification would be in the way.
+    static bool InFullScreenApp
+    {
+        get
+        {
+            const int Busy = 2, Direct3DFullScreen = 3, Presentation = 4;
+            int state;
+            return SHQueryUserNotificationState(out state) == 0 && (state == Busy || state == Direct3DFullScreen || state == Presentation);
+        }
+    }
+
+    // Checks shortly after launch and then daily, waiting for a game or blackout to end, but not for more than a few hours.
+    void UpdateTick()
+    {
+        if ((active || InFullScreenApp) && updateRetries++ < MaxRetries) { updateCheck.Interval = RetryMs; return; }
+        updateRetries = 0;
+        updateCheck.Interval = DayMs;
+        CheckForUpdates(false);
     }
 
     void CheckForUpdates(bool manual)
@@ -629,6 +771,7 @@ sealed class Controller : ApplicationContext
             ui.Post(delegate
             {
                 checkingForUpdate = false;
+                if (active) manual = false;   // a result must not light up the screen or end the blackout; the menu has it
                 if (error != null)
                 {
                     if (manual) tray.ShowBalloonTip(5000, "Couldn't check for updates",
@@ -641,10 +784,9 @@ sealed class Controller : ApplicationContext
                     if (manual) tray.ShowBalloonTip(5000, "Blackout is up to date",
                         "You have the latest version (" + Updater.Current + ").", ToolTipIcon.None);
                 }
-                else if (manual)
+                else if (manual && !InFullScreenApp)
                 {
                     notifiedVersion = found.Version;
-                    Stop();   // a dialog must never sit unseen behind a blackout
                     if (MessageBox.Show("Blackout " + found.Version + " is available (you have " + Updater.Current + ").\n\nInstall it now?",
                             "Blackout", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
                         InstallUpdate();
@@ -654,10 +796,11 @@ sealed class Controller : ApplicationContext
         });
     }
 
-    // Announces each version once, waiting for a blackout to end so the notification doesn't light up the screen.
+    // Announces each version once, waiting for a blackout or game to end so the notification doesn't get in the way.
     void NotifyUpdate()
     {
         if (active || availableUpdate == null || notifiedVersion == availableUpdate.Version) return;
+        if (InFullScreenApp) { updateCheck.Interval = RetryMs; return; }
         notifiedVersion = availableUpdate.Version;
         tray.ShowBalloonTip(5000, "Blackout " + availableUpdate.Version + " is available",
             "Right-click the tray icon and choose Update to install it.", ToolTipIcon.None);
@@ -683,26 +826,30 @@ sealed class Controller : ApplicationContext
                 if (Updater.IsPortable) Updater.ReplacePortable(setup, Application.ExecutablePath);
             }
             catch (Exception ex) { error = ex; }
-            ui.Post(delegate
-            {
-                updating = false;
-                try
-                {
-                    if (error != null) throw error;
-                    if (Updater.IsPortable) { RestartAfterQuit = true; Quit(); return; }
-                    // Keep the current "Start with Windows" choice rather than the installer's default.
-                    var args = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1 /MERGETASKS=\"" +
-                        (StartWithWindows.IsEnabled ? "startup" : "!startup") + "\"";
-                    Process.Start(new ProcessStartInfo(setup, args) { UseShellExecute = true });
-                }
-                catch (Exception ex)
-                {
-                    tray.ShowBalloonTip(5000, "Couldn't install the update", ex.Message, ToolTipIcon.Warning);
-                    return;
-                }
-                Quit();
-            }, null);
+            ui.Post(delegate { FinishUpdate(setup, error); }, null);
         });
+    }
+
+    void FinishUpdate(string setup, Exception error)
+    {
+        // Restarting would uncover the screens, so wait for the blackout to end.
+        if (active) { afterBlackout = () => FinishUpdate(setup, error); return; }
+        updating = false;
+        try
+        {
+            if (error != null) throw error;
+            if (Updater.IsPortable) { RestartAfterQuit = true; Quit(); return; }
+            // Keep the current "Start with Windows" choice rather than the installer's default.
+            var args = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1 /MERGETASKS=\"" +
+                (StartWithWindows.IsEnabled ? "startup" : "!startup") + "\"";
+            Process.Start(new ProcessStartInfo(setup, args) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            tray.ShowBalloonTip(5000, "Couldn't install the update", ex.Message, ToolTipIcon.Warning);
+            return;
+        }
+        Quit();
     }
 
     void BuildMenu()
@@ -739,7 +886,10 @@ sealed class Controller : ApplicationContext
                 if (!Settings.ExcludedDisplays.Remove(id)) Settings.ExcludedDisplays.Add(id);
                 item.Checked = !Settings.ExcludedDisplays.Contains(id);
                 Settings.Save();
-                if (active) BuildForms(forms.Contains(Form.ActiveForm));
+                if (!active) return;
+                coverExcluded = false;
+                CoverScreens(false);
+                if (forms.Count == 0) Stop();   // nothing left to black out
             };
             displays.DropDownItems.Add(item);
         }
@@ -769,10 +919,15 @@ sealed class Controller : ApplicationContext
             hotkeys.DropDownItems.Add(new ToolStripMenuItem(choice, null, (o, e) =>
             {
                 foreach (ToolStripMenuItem other in hotkeys.DropDownItems) other.Checked = other == o;
+                var previous = Settings.Hotkey;
                 Settings.Hotkey = choice;
+                if (!SetHotkey() && hotkey.Registered)   // the previous one still works
+                {
+                    Settings.Hotkey = previous;
+                    foreach (ToolStripMenuItem other in hotkeys.DropDownItems) other.Checked = other.Text == previous;
+                }
                 Settings.Save();
-                SetHotkey();
-                toggle.ShortcutKeyDisplayString = hotkey.Registered ? choice : "";
+                toggle.ShortcutKeyDisplayString = hotkey.Registered ? Settings.Hotkey : "";
             }) { Checked = Settings.Hotkey == choice });
         }
         items.Add(hotkeys);
@@ -821,6 +976,7 @@ sealed class Controller : ApplicationContext
     void Quit()
     {
         availableUpdate = null;   // nothing left to announce
+        afterBlackout = null;
         Stop();
         updateCheck.Stop();
         tray.Visible = false;
